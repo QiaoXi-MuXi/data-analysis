@@ -1,6 +1,9 @@
-# 原始数据与分析输出：所有层级均不上传。
-data/
-out/
+# 原始数据与分析输出：所有层级的内容均不上传，只保留空的 .gitkeep 占位，
+# 让 data/、out/ 的目录结构能出现在仓库里（Git 本身不记录空目录）。
+**/data/*
+!**/data/.gitkeep
+**/out/*
+!**/out/.gitkeep
 /Ra/ra_results.xlsx
 /Ra/surface_plots/
 

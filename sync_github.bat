@@ -73,7 +73,7 @@ goto finish
 
 :check_excluded
 set "SYNC_BLOCKED="
-for /f "delims=" %%F in ('git ls-files -- ":(glob)**/data/**" ":(glob)**/out/**" ":(glob)**/__pycache__/**" "Ra/ra_results.xlsx" "Ra/surface_plots"') do (
+for /f "delims=" %%F in ('git ls-files -- ":(glob)**/data/**" ":(glob)**/out/**" ":(glob)**/__pycache__/**" "Ra/ra_results.xlsx" "Ra/surface_plots" ":(glob,exclude)**/.gitkeep"') do (
     echo [½ûÖ¹ÉÏ´«] "%%F"
     set "SYNC_BLOCKED=1"
 )
