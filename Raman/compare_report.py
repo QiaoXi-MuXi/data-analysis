@@ -128,9 +128,11 @@ def write_reports(out_dir, reference, results):
     return summaries
 
 
-def _cjk_font():
+def _cjk_font(state=None):
     from plot_raman import CJK_FONT, FONT
-    return CJK_FONT or FONT
+    from _style_resolve import font_for_renderer
+    return (font_for_renderer(state, "figure_title_font") or
+            font_for_renderer(state) or CJK_FONT or FONT)
 
 
 def _normalise(values):
@@ -143,20 +145,24 @@ def _x_step(span):
     return 100.0 if span <= 1200 else (200.0 if span <= 3000 else 300.0)
 
 
-def _style_axis(ax, color_label=True):
+def _style_axis(ax, color_label=True, state=None):
     from matplotlib.ticker import MaxNLocator, MultipleLocator
     from plot_raman import BLACK, FONT, LW_FRAME, TICK_LEN, FS
+    from _style_resolve import font_for_renderer
 
+    tick_fs = state.value("tick_font_size_pt", FS) if state else FS
     for spine in ax.spines.values():
         spine.set_linewidth(LW_FRAME)
         spine.set_color(BLACK)
     ax.tick_params(axis="x", direction="inout", length=TICK_LEN,
-                   width=LW_FRAME, labelsize=FS, pad=2)
+                   width=LW_FRAME, labelsize=tick_fs, pad=2)
     ax.tick_params(axis="y", direction="inout", length=TICK_LEN,
-                   width=LW_FRAME, labelsize=FS, pad=2)
+                   width=LW_FRAME, labelsize=tick_fs, pad=2)
     ax.yaxis.set_major_locator(MaxNLocator(nbins=5, steps=[1, 2, 2.5, 3, 5, 10]))
     if color_label:
-        ax.set_xlabel("rel. 1/cm", fontsize=FS, fontfamily=FONT)
+        ax.set_xlabel("rel. 1/cm",
+                      fontsize=state.value("axis_title_font_size_pt", FS) if state else FS,
+                      fontfamily=font_for_renderer(state) or FONT)
 
 
 def render_sample_plot(result, reference, tolerance, normalize, path):
@@ -166,6 +172,9 @@ def render_sample_plot(result, reference, tolerance, normalize, path):
     import matplotlib.pyplot as plt
     from matplotlib.ticker import MultipleLocator
     from plot_raman import DPI, FONT, FS, save_figure
+    from _style_resolve import (figure_size_for_renderer, font_for_renderer,
+                                render_context, state_for_renderer)
+    state = state_for_renderer()
 
     grid = np.asarray(reference.x, dtype=float)
     sample_grid = np.interp(grid, result.detection.x, result.detection.y)
@@ -181,7 +190,9 @@ def render_sample_plot(result, reference, tolerance, normalize, path):
         y_title = "CCD cts"
         residual_title = "CCD cts diff."
 
-    fig = plt.figure(figsize=(2048 / DPI, 1280 / DPI), dpi=DPI, facecolor="white")
+    fig_w, fig_h = figure_size_for_renderer(2048, 1280, state)
+    fig = plt.figure(figsize=(fig_w, fig_h),
+                     dpi=state.value("dpi", DPI) if state else DPI, facecolor="white")
     gs = fig.add_gridspec(2, 1, height_ratios=(2.35, 1.0), hspace=0.08,
                           left=0.085, right=0.972, bottom=0.115, top=0.92)
     ax = fig.add_subplot(gs[0])
@@ -195,16 +206,24 @@ def render_sample_plot(result, reference, tolerance, normalize, path):
     low = min(float(np.min(ref_plot)), float(np.min(sample_plot)))
     high = max(float(np.max(ref_plot)), float(np.max(sample_plot)))
     ax.set_ylim(low - 0.03 * yspan, high + 0.24 * yspan)
-    _style_axis(ax, color_label=False)
+    _style_axis(ax, color_label=False, state=state)
     ax.tick_params(axis="x", labelbottom=False)
-    ax.set_ylabel(y_title, fontsize=FS, fontfamily=FONT)
-    title_font = {"fontsize": 11, "fontfamily": _cjk_font()}
+    ax.set_ylabel(y_title,
+                  fontsize=state.value("axis_title_font_size_pt", FS) if state else FS,
+                  fontfamily=font_for_renderer(state) or FONT)
+    title_font = {"fontsize": state.value("figure_title_font_size_pt", 11) if state else 11,
+                  "fontfamily": _cjk_font(state)}
     ax.set_title(result.sample.label + "  /  " + reference.spectrum.label,
                  loc="left", pad=10, **title_font)
-    legend = ax.legend(loc="upper right", frameon=False, fontsize=8,
+    legend_cfg = state.legend("upper right", 8, None) if state else {
+        "loc": "upper right", "fontsize": 8, "color": None}
+    legend = ax.legend(loc=legend_cfg["loc"], frameon=False,
+                       fontsize=legend_cfg["fontsize"],
                        handlelength=2.0, borderaxespad=.3)
     for text in legend.get_texts():
-        text.set_fontfamily(_cjk_font())
+        text.set_fontfamily(_cjk_font(state))
+        if legend_cfg.get("color"):
+            text.set_color(legend_cfg["color"])
 
     matched = [row for row in result.comparisons if row.status == "matched"]
     matched.sort(key=lambda row: -(row.sample.h if row.sample else 0))
@@ -219,7 +238,8 @@ def render_sample_plot(result, reference, tolerance, normalize, path):
             ax.annotate(f"{row.reference_id} {row.delta:+.2f}",
                         xy=(x, y), xytext=(0, 7 + 7 * (number % 3)),
                         textcoords="offset points", ha="center", va="bottom",
-                        fontsize=7.2, color=COLOR_SAMPLE,
+                        fontsize=state.value("value_label_font_size_pt", 8.0) if state else 8.0,
+                        color=COLOR_SAMPLE,
                         fontfamily=FONT, clip_on=True)
     missing = [row for row in result.comparisons if row.status == "missing"]
     for number, row in enumerate(missing):
@@ -230,8 +250,9 @@ def render_sample_plot(result, reference, tolerance, normalize, path):
             ax.annotate(f"{row.reference_id} 缺", xy=(row.reference.center, 0.035),
                         xycoords=("data", "axes fraction"), xytext=(0, 2),
                         textcoords="offset points", ha="center", va="bottom",
-                        fontsize=7.2, color=COLOR_MISSING,
-                        fontfamily=_cjk_font(), clip_on=True)
+                        fontsize=state.value("value_label_font_size_pt", 8.0) if state else 8.0,
+                        color=COLOR_MISSING,
+                        fontfamily=_cjk_font(state), clip_on=True)
     for number, row in enumerate([row for row in result.comparisons
                                   if row.status == "new"]):
         if row.sample is None:
@@ -242,8 +263,9 @@ def render_sample_plot(result, reference, tolerance, normalize, path):
         if number < label_limit:
             ax.annotate("新增", xy=(row.sample.center, y), xytext=(0, -9),
                         textcoords="offset points", ha="center", va="top",
-                        fontsize=7.2, color=COLOR_NEW,
-                        fontfamily=_cjk_font(), clip_on=True)
+                        fontsize=state.value("value_label_font_size_pt", 8.0) if state else 8.0,
+                        color=COLOR_NEW,
+                        fontfamily=_cjk_font(state), clip_on=True)
 
     axr.plot(grid, residual, color="#566573", lw=.8)
     axr.axhline(0, color="black", lw=.6)
@@ -253,14 +275,17 @@ def render_sample_plot(result, reference, tolerance, normalize, path):
     axr.set_xlim(float(grid[0]), float(grid[-1]))
     axr.xaxis.set_major_locator(MultipleLocator(_x_step(float(grid[-1] - grid[0]))))
     _style_axis(axr, color_label=False)
-    axr.set_ylabel(residual_title, fontsize=FS, fontfamily=FONT)
-    axr.set_xlabel("rel. 1/cm", fontsize=FS, fontfamily=FONT)
+    axis_font = state.value("axis_title_font_size_pt", FS) if state else FS
+    axis_family = font_for_renderer(state) or FONT
+    axr.set_ylabel(residual_title, fontsize=axis_font, fontfamily=axis_family)
+    axr.set_xlabel("rel. 1/cm", fontsize=axis_font, fontfamily=axis_family)
     for label in ax.get_xticklabels():
         label.set_visible(False)
     fig.text(0.985, 0.045, f"tolerance ±{tolerance:g} cm-1",
-             ha="right", va="bottom", fontsize=7.5, color="#7f8c8d",
-             fontfamily=FONT)
-    save_figure(fig, str(path))
+             ha="right", va="bottom",
+             fontsize=state.value("value_label_font_size_pt", 8.0) if state else 8.0,
+             color="#7f8c8d", fontfamily=FONT)
+    save_figure(fig, str(path), state=state)
     plt.close(fig)
     return path
 
@@ -272,6 +297,9 @@ def render_shift_plot(results, tolerance, path):
     import matplotlib.pyplot as plt
     from matplotlib.ticker import MultipleLocator
     from plot_raman import DPI, FONT, FS, save_figure
+    from _style_resolve import (figure_size_for_renderer, font_for_renderer,
+                                render_context, state_for_renderer)
+    state = state_for_renderer()
 
     series = []
     for result in results:
@@ -283,10 +311,12 @@ def render_shift_plot(results, tolerance, path):
             series.append((result.sample.label, points, result.sample.path))
     if not series:
         return None
-    fig = plt.figure(figsize=(2048 / DPI, 1024 / DPI), dpi=DPI, facecolor="white")
+    fig_w, fig_h = figure_size_for_renderer(2048, 1024, state)
+    fig = plt.figure(figsize=(fig_w, fig_h),
+                     dpi=state.value("dpi", DPI) if state else DPI, facecolor="white")
     ax = fig.add_axes((0.085, 0.14, 0.84 if len(series) <= 8 else 0.78, 0.75))
     for index, (label, points, _path) in enumerate(series):
-        color = COLORS[index % len(COLORS)]
+        color = state.series_color(index, COLORS) if state else COLORS[index % len(COLORS)]
         xs = [point[0] for point in points]
         ys = [point[1] for point in points]
         ax.scatter(xs, ys, s=25, color=color, alpha=.82, edgecolors="none", label=label)
@@ -294,26 +324,39 @@ def render_shift_plot(results, tolerance, path):
     ax.axhline(tolerance, color="#b9775d", lw=.65, ls="--")
     ax.axhline(-tolerance, color="#b9775d", lw=.65, ls="--")
     ax.axhspan(-tolerance, tolerance, color="#e9f0e5", alpha=.45, zorder=0)
-    _style_axis(ax)
-    ax.set_xlabel("reference peak / cm-1", fontsize=FS, fontfamily=FONT)
-    ax.set_ylabel("delta = sample - reference / cm-1", fontsize=FS, fontfamily=FONT)
+    _style_axis(ax, state=state)
+    axis_font = state.value("axis_title_font_size_pt", FS) if state else FS
+    axis_family = font_for_renderer(state) or FONT
+    ax.set_xlabel("reference peak / cm-1", fontsize=axis_font, fontfamily=axis_family)
+    ax.set_ylabel("delta = sample - reference / cm-1", fontsize=axis_font, fontfamily=axis_family)
     ax.set_title("匹配峰位偏差", loc="left", pad=10,
-                 fontsize=11, fontfamily=_cjk_font())
+                 fontsize=state.value("figure_title_font_size_pt", 11) if state else 11,
+                 fontfamily=_cjk_font(state))
     all_x = [point[0] for _label, points, _path in series for point in points]
     ax.xaxis.set_major_locator(MultipleLocator(
         _x_step(max(all_x) - min(all_x)) if len(all_x) > 1 else 100))
     if len(series) <= 8:
-        legend = ax.legend(loc="upper right", frameon=False, fontsize=8,
+        legend_cfg = state.legend("upper right", 7.0, None) if state else {
+        "loc": "upper right", "fontsize": 7.0}
+        legend = ax.legend(loc=legend_cfg["loc"], frameon=False,
+                           fontsize=legend_cfg["fontsize"],
                            handletextpad=.4, borderaxespad=.3)
     else:
-        legend = ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0),
-                           frameon=False, fontsize=max(6.5, 8 - len(series) / 10),
+        legend_cfg = state.legend("upper left", 7.0, None) if state else {
+            "loc": "upper left", "fontsize": 7.0,
+            "bbox": (1.01, 1.0)}
+        legend = ax.legend(loc=legend_cfg["loc"],
+                           bbox_to_anchor=legend_cfg["bbox"] or (1.01, 1.0),
+                           frameon=False, fontsize=legend_cfg["fontsize"],
                            borderaxespad=0)
     for text in legend.get_texts():
-        text.set_fontfamily(_cjk_font())
+        text.set_fontfamily(_cjk_font(state))
+        if legend_cfg.get("color"):
+            text.set_color(legend_cfg["color"])
     fig.text(0.985, 0.04, f"shaded: ±{tolerance:g} cm-1", ha="right", va="bottom",
-             fontsize=7.5, color="#7f8c8d", fontfamily=FONT)
-    save_figure(fig, str(path))
+             fontsize=state.value("value_label_font_size_pt", 8.0) if state else 8.0,
+             color="#7f8c8d", fontfamily=FONT)
+    save_figure(fig, str(path), state=state)
     plt.close(fig)
     return path
 

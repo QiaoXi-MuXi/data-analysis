@@ -12,12 +12,12 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 title Nanoindentation Analysis
 
-rem ---- 让 Python 输出与控制台代码页一致 ----
-set "CP=936"
-for /f "tokens=2 delims=:" %%c in ('chcp') do set "CP=%%c"
-set "CP=%CP: =%"
-if not defined CP set "CP=936"
-set "PYTHONIOENCODING=cp%CP%"
+rem ---- 本 BAT 为 GBK：强制 cp936 显示与 Python 输出，退出时还原 ----
+set "OLDCP="
+for /f "tokens=2 delims=:" %%c in ('chcp') do set "OLDCP=%%c"
+set "OLDCP=%OLDCP: =%"
+if not "%OLDCP%"=="936" chcp 936 >nul
+set "PYTHONIOENCODING=cp936"
 set "PYTHONUTF8=0"
 
 echo.
@@ -33,6 +33,7 @@ if not exist "%PYEXE%" (
     echo         请保持目录结构: 项目根\python\python.exe
     echo.
     if not defined DATA_ANALYSIS_NO_PAUSE pause
+    call :restore_cp
     exit /b 1
 )
 
@@ -48,11 +49,12 @@ if not exist "%~dp0..\python\Lib\site-packages\xlrd" (
     echo         "%PYEXE%" -m pip install -r "%~dp0..\python\requirements.txt"
     echo.
     if not defined DATA_ANALYSIS_NO_PAUSE pause
+    call :restore_cp
     exit /b 1
 )
 
 if not exist "%~dp0config.xlsx" (
-    echo  第一次运行: 先按 data\ 生成 config.xlsx 配置表
+    echo  第一次运行: 先双击 fill_config.bat 由 data\ 生成 config.xlsx
 )
 
 echo  使用解释器: %PYEXE%
@@ -63,23 +65,19 @@ set "RC=%ERRORLEVEL%"
 
 echo.
 if not "%RC%"=="0" (
-    echo  [失败] 退出码 %RC%, 请查看上方提示
+    echo  [失败] 退出码 %RC%, 请查看上方提示; 旧结果与原始数据未被删除。
     echo.
     if not defined DATA_ANALYSIS_NO_PAUSE pause
-    endlocal
+    call :restore_cp
     exit /b %RC%
 )
 
-echo  [完成] 结果已写入 out\ :
-echo          nano_results.xlsx   分组统计/配对检验/质控
-echo          report.md           数据结论
-echo          summary.json        机器可读汇总
-echo          indent_detail.csv   逐次压痕数据
-echo          figures\index.md    图片索引(总图/每样品/每文件)
-echo.
-echo  想改图例名称或样品编号: 打开 config.xlsx 修改后重跑本脚本
-echo  想重新导入 data\ 里的文件: 双击 fill_config.bat
-echo.
-echo  本次运行结束, 窗口自动关闭 (出错时才停住)
-endlocal
+echo  [完成] 结果表: %~dp0out\nano_results.xlsx
+echo         报告: %~dp0out\report.md    汇总: %~dp0out\summary.json
+if not defined DATA_ANALYSIS_NO_PAUSE start "" "%~dp0out"
+call :restore_cp
 exit /b 0
+
+:restore_cp
+if defined OLDCP if not "%OLDCP%"=="936" chcp %OLDCP% >nul
+goto :eof

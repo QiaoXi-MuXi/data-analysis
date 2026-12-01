@@ -19,7 +19,7 @@ code = open(os.path.join(HERE, "plot_raman.py"), encoding="utf-8").read()
 used = set(re.findall(r'get\("(\w+)"\)', code)) | {"xmin", "xmax"}
 
 wb = openpyxl.load_workbook(os.path.join(HERE, "stack.xlsx"), data_only=True)
-hdr = [c.value for c in wb.worksheets[0][1]]
+hdr = [c.value for c in wb.worksheets[0][1] if c.value not in (None, "")]
 
 row = [ln for ln in readme.splitlines() if ln.startswith("| 文件 |")][0]
 doc_hdr = [c.strip() for c in row.strip("|").split("|")]
@@ -37,7 +37,7 @@ ok = (sorted(used) == sorted(norm_header(h) for h in hdr)
 
 # 拼图表：代码里的键、模板表头、README 那张表的表头三处必须一致
 mwb = openpyxl.load_workbook(os.path.join(HERE, "montage.xlsx"), data_only=True)
-mhdr = [c.value for c in mwb.worksheets[0][1]]
+mhdr = [c.value for c in mwb.worksheets[0][1] if c.value not in (None, "")]
 mrow = [ln for ln in readme.splitlines() if ln.startswith("| 组名 |")][0]
 mdoc = [c.strip() for c in mrow.strip("|").split("|")]
 print("montage xlsx:", mhdr)

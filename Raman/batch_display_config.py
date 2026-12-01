@@ -570,6 +570,13 @@ def write_batch_workbook(path, src=None, scans=None, references=None,
             "点号是不同位置，扫描号是同点重复；两者不得混为一谈。",
             "“代表谱”和“归一化”只控制显示；定量仍由现有 compare 核心完成。",
             "缺失扫描、无实物图、意外文件会写入清单和 batch_run.json，不会静默补值。",
+            "",
+            "样式（字体/字号/颜色/图例/网格/DPI）写在追加的“样式设置”工作表：",
+            "  - 留空 = 继承本工具默认；只改你明确填写的字段，旧列和旧表不受影响。",
+            "  - 字号单位 pt；峰值标注默认 10 pt、最小标注下限默认 8 pt（允许 6–24 pt）。",
+            "  - “系列颜色”同时作用于谱线、峰标注/引线和图例标记；“图例文字颜色”只改图例文字。",
+            "  - 旧版没有这张表的 batch_display.xlsx 直接可用，无需手工补列；",
+            "    用本模板重新生成时才会追加空的样式表，已填的值、自建工作表和列顺序保留。",
         ):
             info.append([line])
         for target in (sheet, reference_sheet, parameter_sheet):
@@ -592,6 +599,12 @@ def write_batch_workbook(path, src=None, scans=None, references=None,
             target.add_data_validation(rule)
             rule.add("%s2:%s1048576" % (column, column))
         _atomic_save(workbook, path)
+        # 幂等追加空样式表：旧表直接用，不强制补列；已有值/工作表/列顺序保留。
+        try:
+            from _style_resolve import ensure_style_sheets
+            ensure_style_sheets(path)
+        except ImportError:
+            pass
         return path
     finally:
         workbook.close()

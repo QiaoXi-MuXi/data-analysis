@@ -17,13 +17,14 @@ MODULES = {
               'raman_montage.py', '_make_montage_xlsx.py',
               'batch_display_config.py', 'batch_display_data.py',
               'batch_display_plots.py', 'batch_display_runner.py',
-              '_make_batch_display_xlsx.py'),
+              '_make_batch_display_xlsx.py', '_style_resolve.py'),
     'CLSM': ('extract_groove.py', 'clsm_inputs.py', 'profile_measurement.py', 'profile_sampling.py', 'profile_plots.py', 'surface_plots.py', 'inspect_zen_lsm.py'),
     'ER': ('fill_reimbursement.py',),
-    'sci-pic': ('plot_sci_pic.py', 'build_previews.py', 'templates.json', 'templates/sci_pic.xlsx',
+    'sci-pic': ('plot_sci_pic.py', 'style_integration.py', 'build_previews.py', 'composite.py', 'compose.bat',
+                'templates.json', 'templates/sci_pic.xlsx',
                 'templates/removal_rate.xlsx', 'previews/roughness.png', 'previews/removal_rate.png'),
     'Nanoindentation Analysis': ('nano_analysis.py', 'nano_core.py', 'nano_config.py',
-                                 'nano_plots.py', '_fill_config.py', 'config.json',
+                                 'nano_plots.py', 'nano_style.py', '_fill_config.py', 'config.json',
                                  'config.xlsx', 'run.bat', 'fill_config.bat'),
 }
 DEPENDENCIES = ('numpy', 'matplotlib', 'PIL', 'openpyxl', 'xlrd', 'win32api',
@@ -73,6 +74,26 @@ def main() -> int:
                 report(valid, f'{name}/{path.name}：GBK兼容、CRLF换行、无BOM')
             except UnicodeError as exc:
                 report(False, f'{name}/{path.name} 编码：{exc}')
+                continue
+            if path.name.casefold() == 'run.bat':
+                # BAT_CONVENTIONS.md 里可自动核对的部分；模块差异不在此列。
+                lowered = text.casefold()
+                for marker, label in (('cd /d "%~dp0"', '从脚本目录解析路径'),
+                                      ('..\\python\\python.exe', '只调共享解释器'),
+                                      ('data_analysis_no_pause', '统一免暂停变量'),
+                                      ('exit /b', '保留真实退出码')):
+                    report(marker in lowered, f'{name}/run.bat 约定：{label}')
+
+    # 根级共享包（无独立 run.bat）：只校验源码语法与入口文件存在。
+    for package in sorted((ROOT / 'plot_style',)):
+        sources = sorted(package.rglob('*.py'))
+        for path in sources:
+            try:
+                ast.parse(path.read_text(encoding='utf-8-sig'), filename=str(path))
+                report(True, f'{package.name}/{path.relative_to(package).as_posix()} 语法')
+            except (SyntaxError, UnicodeError, OSError) as exc:
+                report(False, f'{package.name}/{path.relative_to(package).as_posix()} 语法或编码：{exc}')
+        report((package / '__init__.py').is_file(), f'{package.name} 共享包入口 __init__.py')
 
     # GUI依赖为可选项；基础检查只校验新增源码，GUI导入由run_gui.bat --check检查。
     gui_sources = sorted((ROOT / 'gui').glob('*.py'))

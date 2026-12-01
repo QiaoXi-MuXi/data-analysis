@@ -56,6 +56,8 @@ def sample_columns(document):
         columns = ['enabled', 'file', 'stem', 'high']
     elif document.module == 'Raman' and document.options.get('mode') == 'compare':
         columns = ['enabled', 'file', 'label', 'height', 'peaks']
+    elif document.module == 'Nano':
+        columns = ['enabled', 'file', 'label', 'sample', 'point', 'group']
     else:
         columns = ['enabled', 'file', 'label', 'normalize', 'height']
     return [*columns, '_status']
@@ -347,7 +349,8 @@ class ConfigEditor(QWidget):
         export = QPushButton('导出 / 另存为')
         menu = QMenu(export)
         menu.addAction('样本参数 CSV…', self.export_table)
-        if document.module == 'Ra' or (document.module == 'Raman' and document.options.get('mode') == 'compare'):
+        if (document.module == 'Ra' or (document.module == 'Raman' and document.options.get('mode') == 'compare')
+                or document.module == 'Nano'):
             menu.addAction('Excel 配置（含运行参数）…', self.export_excel)
         menu.addAction('项目另存为 JSON…', self.save_as_requested.emit)
         export.setMenu(menu)
@@ -587,7 +590,9 @@ class ConfigEditor(QWidget):
     def choose_source(self):
         if not self.document.rows:
             return
-        pattern = '表面数据 (*.dat *.bmp *.png *.jpg *.jpeg)' if self.document.module == 'Ra' else '光谱 (*.txt)'
+        pattern = ('表面数据 (*.dat *.bmp *.png *.jpg *.jpeg)' if self.document.module == 'Ra'
+                   else 'Excel 工作簿 (*.xls *.xlsx)' if self.document.module == 'Nano'
+                   else '光谱 (*.txt)')
         path, _ = QFileDialog.getOpenFileName(self, '重新选择源文件（保留本行参数）', str(self.document.base), pattern)
         if path:
             self.model.set_value(self.selected_row, 'file', str(Path(path).resolve()))
@@ -599,7 +604,9 @@ class ConfigEditor(QWidget):
                 enabled = flag(row.get('enabled'), True)
             except ValueError:
                 enabled = True
-            matched = not query or any(query in str(row.get(key, '')).casefold() for key in ('file', 'stem', 'label', 'region'))
+            matched = not query or any(query in str(row.get(key, '')).casefold()
+                                       for key in ('file', 'stem', 'label', 'region',
+                                                   'sample', 'point', 'group', 'note'))
             self.table.setRowHidden(index, not matched or (self.only_enabled.isChecked() and not enabled))
 
     def selected(self, current, previous):
@@ -879,7 +886,10 @@ class ConfigEditor(QWidget):
 
 
     def export_excel(self):
-        path, _ = QFileDialog.getSaveFileName(self, '导出 Excel 配置（新文件）', str(self.document.base / 'ra_config_export.xlsx'), 'Excel (*.xlsx)')
+        default = {'Ra': 'ra_config_export.xlsx', 'Nano': 'nano_config_export.xlsx'}.get(
+            self.document.module, 'raman_compare_export.xlsx')
+        path, _ = QFileDialog.getSaveFileName(self, '导出 Excel 配置（新文件）',
+                                              str(self.document.base / default), 'Excel (*.xlsx)')
         if path:
             try:
                 export_xlsx(self.document, path)

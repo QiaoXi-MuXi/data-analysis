@@ -8,14 +8,15 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import sys
 import uuid
 
 import csv as _csv
 
 from documents import (resolve_sci_pic_style, sci_pic_style_rows, sci_pic_style_values,
                        write_sci_pic_style_rows)
-from model import (Command, PlotRequest, PlotResult, SciPicRequest, SourceRef,
-                   SCI_PIC_PROJECT, as_path, sci_pic_command)
+from model import (Command, CompositeRequest, CompositeResult, PlotRequest, PlotResult,
+                   SciPicRequest, SourceRef, SCI_PIC_PROJECT, as_path, sci_pic_command)
 from runs import PreparedRun, save_record
 
 
@@ -495,3 +496,265 @@ def collect_plot_result(record):
         manifest=str(record.get('manifest_path', '')),
         message=str(record.get('message', '')),
         errors=tuple(str(item) for item in record.get('errors', [])))
+
+
+# --------------------------------------------------------------------------- #
+# 多面板组图服务层：GUI 只调用 composite 引擎，不复制布局算法、不直读原图。
+# --------------------------------------------------------------------------- #
+
+def composite_engine(root):
+    """Load the composite engine module by path (Qt-free, isolated import).
+
+    The sandboxed GUI root may hold only inputs/outputs; fall back to the real
+    workspace engine shipped next to this package so tests and packaged runs share
+    the same layout code. Register the module in ``sys.modules`` before exec so
+    dataclass annotations can resolve the owning module.
+    """
+    sandbox = Path(root) / 'sci-pic' / 'composite.py'
+    candidate = sandbox if sandbox.is_file() else (Path(__file__).resolve().parents[1] / 'sci-pic' / 'composite.py')
+    name = '_workbench_composite'
+    spec = importlib.util.spec_from_file_location(name, candidate)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def list_composite_images(root, data_dir: str, limit: int = 2000) -> tuple[list[dict], bool]:
+    """Read-only discovery for the GUI file picker; final filtering stays in engine."""
+    engine = composite_engine(root)
+    source = as_path(data_dir, root)
+    if not source.is_dir():
+        return [], False
+    panels = engine.discover_images(source)
+    clipped = panels[:limit]
+    return [{'source_id': p.source_id, 'name': p.rel_name, 'width_px': p.width_px,
+             'height_px': p.height_px, 'aspect': round(p.aspect, 3),
+             'direction': p.direction, 'format': p.format, 'path': p.path} for p in clipped], len(panels) > limit
+
+
+def default_matrix_axes() -> list[dict]:
+    """方向轴页内编辑的初始内容：两条启用渐变轴，范围跟随当前行列。"""
+    return [
+        {"轴ID": "axis-h", "启用": "是", "方向": "horizontal", "标题": "",
+         "范围起点": "", "范围终点": "", "箭头端": "end", "箭头形状": "filled",
+         "颜色模式": "gradient", "颜色": "#4BA3C7", "渐变终点色": "#E78A8A",
+         "线宽_pt": "5", "箭头长度_mm": "4.0", "箭头宽度_mm": "2.5", "标题偏移_mm": "1.0"},
+        {"轴ID": "axis-v", "启用": "是", "方向": "vertical", "标题": "",
+         "范围起点": "", "范围终点": "", "箭头端": "end", "箭头形状": "filled",
+         "颜色模式": "gradient", "颜色": "#6C8EBF", "渐变终点色": "#E78A8A",
+         "线宽_pt": "5", "箭头长度_mm": "4.0", "箭头宽度_mm": "2.5", "标题偏移_mm": "1.0"},
+    ]
+
+
+def read_composite_document(root, request: CompositeRequest) -> dict:
+    """Load the shared editable matrix document from a project, workbook or directory."""
+    from scipic_config import read_matrix_document, scene_document
+
+    root = Path(root)
+    if request.project.strip():
+        scene = composite_scene_open(root, request.project)["scene"]
+        document = scene_document(scene)
+        sources = {item.get("source_id"): item for item in scene.get("sources", [])}
+        boxes = (scene.get("layout") or {}).get("boxes") or []
+        for index, box in enumerate(boxes):
+            if index < len(document["panels"]):
+                source = sources.get(box.get("source_id"), {})
+                document["panels"][index]["面板标题"] = str(source.get("panel_title", ""))
+        return document
+    if request.workbook.strip():
+        path = as_path(request.workbook, root)
+        if path.suffix.lower() == ".json":
+            document = composite_engine(root).read_matrix_config(path)
+            document["workbook"] = str(path)
+            return document
+        document = read_matrix_document(path)
+        try:
+            _panels, _matrix, _axes, summary = composite_engine(root).load_matrix_workbook(path)
+            document["settings"] = dict(summary.get("settings") or document.get("settings") or {})
+        except Exception:
+            # Keep the table editable so the user can repair a missing/broken source.
+            pass
+        document["workbook"] = str(path)
+        return document
+    engine = composite_engine(root)
+    source = as_path(request.data_dir, root)
+    panels = engine.discover_images(source, recursive=request.recursive)
+    if not panels:
+        raise ValueError(f"位图目录没有可用图片：{source}")
+    count = len(panels)
+    rows = request.rows or max(1, int(count ** 0.5 + 0.999))
+    columns = request.columns or max(1, (count + rows - 1) // rows)
+    if request.rows and not request.columns:
+        columns = max(1, (count + rows - 1) // rows)
+    elif request.columns and not request.rows:
+        rows = max(1, (count + columns - 1) // columns)
+    panel_rows = []
+    for index, panel in enumerate(panels):
+        panel_rows.append({"启用": "是", "图片路径": panel.path,
+                           "行组": f"行{index // columns + 1}", "列组": f"列{index % columns + 1}",
+                           "行顺序": index // columns + 1, "列顺序": index % columns + 1,
+                           "编号": "", "父面板编号": "", "适配方式": request.fit or "fit",
+                           "面板标题": "", "备注": ""})
+    return {"version": 1, "workbook": "", "panels": panel_rows,
+            "rows": [{"行组": f"行{i + 1}", "显示标题": f"行{i + 1}", "顺序": i + 1}
+                     for i in range(rows)],
+            "columns": [{"列组": f"列{i + 1}", "显示标题": f"列{i + 1}", "顺序": i + 1}
+                        for i in range(columns)], "axes": default_matrix_axes(),
+            "settings": {"label_position": request.label_position, "label_style": request.label_style,
+                         "label_order": "row-major", "fit": request.fit or "fit"}}
+
+
+def save_composite_document(root, document: dict, path=None) -> str:
+    """Persist matrix paths, grouping, captions, fit and settings exactly as edited."""
+    if int(document.get("version", 0)) != 1:
+        raise ValueError("组图文档版本必须为 1。")
+    raw_path = str(path or document.get("workbook") or "").strip()
+    if not raw_path:
+        raise ValueError("保存矩阵文档需要指定工作簿路径。")
+    target = as_path(raw_path, root)
+    engine = composite_engine(root)
+    if target.suffix.lower() == ".json":
+        original = document.get("workbook")
+        return str(engine.write_matrix_config(target, document, source_path=as_path(original, root) if original else None))
+    return str(engine.write_matrix_document(target, document))
+
+
+def recommend_composite_layout(root, request: CompositeRequest) -> dict:
+    """Return candidate layouts, scores and reasons without writing images.
+
+    Fixed presets honor the user's explicit rows/columns and produce the
+    deterministic plan as the single candidate; only ``recommended`` samples
+    the layout families and ranks them by score.
+    """
+    engine = composite_engine(root)
+    if request.workbook.strip():
+        workbook = as_path(request.workbook, root)
+        panels, matrix, axes, _summary = engine.load_matrix_source(workbook)
+        selected = engine.build_matrix_layout(
+            panels, fit=request.fit, gap_mm=request.gap_mm, margin_mm=request.margin_mm,
+            label_position=request.label_position, label_size_pt=request.label_size_pt,
+            label_style=request.label_style, width_cm=request.width_cm,
+            matrix=matrix, axes=axes)
+        return {'panel_count': len(panels), 'candidates': [selected.to_dict()],
+                'selected': selected.to_dict()}
+    data = as_path(request.data_dir, root)
+    panels = engine.discover_images(data, recursive=request.recursive)
+    fixed = request.layout in ("grid", "custom", "single-row", "single-column")
+    # 规则网格未指定任何行列时，回退到族采样，避免空网格直接报错。
+    if fixed and request.layout in ("grid", "custom") and not (request.rows or request.columns):
+        fixed = False
+    if fixed:
+        preset = "grid" if request.layout == "custom" else request.layout
+        selected = engine.apply_fixed_grid(
+            panels, rows=request.rows, columns=request.columns, fit=request.fit,
+            gap_mm=request.gap_mm, margin_mm=request.margin_mm,
+            label_position=request.label_position, label_size_pt=request.label_size_pt,
+            label_style=request.label_style, width_cm=request.width_cm, layout_name=preset)
+        candidates = [selected]
+    else:
+        candidates = engine.generate_candidates(
+            panels, fit=request.fit, gap_mm=request.gap_mm, margin_mm=request.margin_mm,
+            label_position=request.label_position, label_size_pt=request.label_size_pt,
+            label_style=request.label_style, target=request.target, width_cm=request.width_cm)
+    return {
+        'panel_count': len(panels),
+        'candidates': [c.to_dict() for c in candidates],
+        'selected': candidates[0].to_dict() if candidates else None,
+    }
+
+
+def composite_scene_open(root, project_path: str) -> dict:
+    """打开已存工程：读取场景并逐条核对源图哈希；不静默重绑缺失源图。"""
+    engine = composite_engine(root)
+    path = as_path(project_path, root)
+    scene = engine.load_project(path)
+    checks = engine.verify_sources(scene)
+    missing = [item for item in checks if item['status'] != 'ok']
+    if missing:
+        raise engine.CompositeError('；'.join(item['message'] for item in missing))
+    return {'scene': scene, 'checks': checks, 'project_file': str(path)}
+
+
+def composite_scene_list_objects(scene: dict) -> list[dict]:
+    """场景对象清单（供图层列表 / 属性面板），按 z 序排列。"""
+    objects = sorted(scene.get('objects', []), key=lambda o: o.get('z_order', 0))
+    return [{'id': o['id'], 'type': o['type'], 'text': o.get('text', ''),
+             'bounds': list(o.get('bounds', [])), 'visible': o.get('visible', True),
+             'locked': o.get('locked', False),
+             'role': o.get('style', {}).get('role', '')} for o in objects]
+
+
+def composite_scene_update_object(scene: dict, object_id: str, *, bounds=None, text=None,
+                                  visible=None, locked=None, style_patch=None) -> dict:
+    """更新单个对象；返回变更前快照用于撤销。对象不存在时报错。"""
+    target = next((o for o in scene.get('objects', []) if o['id'] == object_id), None)
+    if target is None:
+        raise ValueError(f'场景对象不存在：{object_id}')
+    snapshot = json.loads(json.dumps(target, ensure_ascii=False))
+    if bounds is not None:
+        target['bounds'] = [float(v) for v in bounds]
+    if text is not None and target['type'] in ('text', 'arrow'):
+        target['text'] = str(text)
+    if visible is not None:
+        target['visible'] = bool(visible)
+    if locked is not None:
+        target['locked'] = bool(locked)
+    if isinstance(style_patch, dict):
+        target.setdefault('style', {}).update(style_patch)
+    return snapshot
+
+
+def composite_scene_restore(scene: dict, snapshot: dict) -> None:
+    """按撤销快照恢复对象；用于撤销 / 重做栈。"""
+    target = next((o for o in scene.get('objects', []) if o['id'] == snapshot['id']), None)
+    if target is None:
+        scene.setdefault('objects', []).append(snapshot)
+        return
+    target.clear()
+    target.update(json.loads(json.dumps(snapshot, ensure_ascii=False)))
+
+
+def composite_scene_save(root, scene: dict, project_path: str | None = None) -> str:
+    """保存工程 JSON（原子写入，保留备份）。"""
+    engine = composite_engine(root)
+    path = as_path(project_path, root) if project_path else (
+        root / 'sci-pic' / 'out' / 'composite' / 'composite_project.json')
+    engine.save_project(scene, path)
+    return str(path)
+
+
+def run_composite_request(root, request: CompositeRequest) -> CompositeResult:
+    engine = composite_engine(root)
+    source = as_path(request.data_dir, root) if request.data_dir else None
+    project = as_path(request.project, root) if request.project.strip() else None
+    workbook = as_path(request.workbook, root) if request.workbook.strip() else None
+    output = as_path(request.output_dir, root)
+    try:
+        result = engine.run_composite(
+            data_dir=source, project_path=project, workbook_path=workbook,
+            out_dir=output,
+            layout=request.layout, rows=request.rows, columns=request.columns,
+            width_cm=request.width_cm, gap_mm=request.gap_mm, margin_mm=request.margin_mm,
+            fit=request.fit, dpi=request.dpi, label_position=request.label_position,
+            label_size_pt=request.label_size_pt, label_style=request.label_style,
+            sort=request.sort, title=request.title, target=request.target,
+            recursive=request.recursive, formats=tuple(request.formats),
+            layout_spec=request.layout_spec)
+        run_dir = Path(result['run_dir'])
+        report = result['report']
+        return CompositeResult(
+            status='completed', run_dir=str(run_dir),
+            outputs=tuple(str(Path(item)) for item in result['outputs']),
+            project_file=str(run_dir / 'composite_project.json'),
+            manifest=str(run_dir / 'input_manifest.json'),
+            layout=str(run_dir / 'layout.json'),
+            panel_count=report['panel_count'], candidate_count=report['candidate_count'],
+            message='组图已生成，工程可重新打开继续编辑。')
+    except engine.CompositeError as exc:
+        return CompositeResult(status='error', run_dir='', outputs=(),
+                               message=str(exc), errors=(type(exc).__name__,))
+    except Exception as exc:  # pragma: no cover - defensive boundary for GUI display
+        return CompositeResult(status='error', run_dir='', outputs=(),
+                               message=f'{type(exc).__name__}: {exc}',
+                               errors=(type(exc).__name__,))

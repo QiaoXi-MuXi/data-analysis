@@ -10,12 +10,12 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 title Zygo Ra 提取
 
-rem ---- 让 Python 输出与 cmd 代码页一致, 避免中文乱码 ----
-set "CP=936"
-for /f "tokens=2 delims=:" %%c in ('chcp') do set "CP=%%c"
-set "CP=%CP: =%"
-if not defined CP set "CP=936"
-set "PYTHONIOENCODING=cp%CP%"
+rem ---- 本 BAT 为 GBK：强制 cp936 显示与 Python 输出，退出时还原 ----
+set "OLDCP="
+for /f "tokens=2 delims=:" %%c in ('chcp') do set "OLDCP=%%c"
+set "OLDCP=%OLDCP: =%"
+if not "%OLDCP%"=="936" chcp 936 >nul
+set "PYTHONIOENCODING=cp936"
 set "PYTHONUTF8=0"
 
 echo.
@@ -33,6 +33,7 @@ if not exist "%PYEXE%" (
     echo             ^<任意位置^>\Ra\run.bat
     echo.
     if not defined DATA_ANALYSIS_NO_PAUSE pause
+    call :restore_cp
     exit /b 1
 )
 
@@ -48,11 +49,12 @@ if not exist "%~dp0..\python\Lib\site-packages\numpy" (
     echo         "%~dp0..\python\python.exe" -m pip install -r "%~dp0..\python\requirements.txt"
     echo.
     if not defined DATA_ANALYSIS_NO_PAUSE pause
+    call :restore_cp
     exit /b 1
 )
 
 echo  使用解释器: %PYEXE%
-echo  控制台代码页: %CP%    输出编码: %PYTHONIOENCODING%
+echo  控制台代码页: cp936    输出编码: %PYTHONIOENCODING%
 echo.
 
 rem ---- 每个区域几张图 ----
@@ -88,22 +90,20 @@ set "ERRCODE=%ERRORLEVEL%"
 
 echo.
 if not "%ERRCODE%"=="0" (
-    echo  [失败] 退出码 %ERRCODE%, 请查看上方提示
+    echo  [失败] 退出码 %ERRCODE%, 请查看上方提示; 旧结果与原始数据未被删除。
     echo.
     if not defined DATA_ANALYSIS_NO_PAUSE pause
-    endlocal
+    call :restore_cp
     exit /b %ERRCODE%
 )
 
-echo  [完成] 结果已输出到本目录:
-echo           ra_config.xlsx       输入配置（修改这里）
-echo           ra_results.xlsx      结果表格
-echo           out\bmp           截图的独立三维图
-echo           out\dat\combined  DAT四图联合图，含min / medoid
-echo           out\dat\single    DAT独立三维图，含min / medoid
-echo           修改ra_config.xlsx并保存，双击本入口重新生成结果
-echo.
-
-echo  本次运行结束, 窗口自动关闭 (出错时才会停住)
-endlocal
+echo  [完成] 结果表: %~dp0ra_results.xlsx
+echo         图像目录: %~dp0out
+echo         配置表: %~dp0ra_config.xlsx (改完保存后重新双击本入口)
+if "%~1"=="" if not defined DATA_ANALYSIS_NO_PAUSE start "" "%~dp0out"
+call :restore_cp
 exit /b 0
+
+:restore_cp
+if defined OLDCP if not "%OLDCP%"=="936" chcp %OLDCP% >nul
+goto :eof

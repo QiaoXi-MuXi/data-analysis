@@ -100,8 +100,12 @@ class MontageFillTests(TempCase):
                          [("1", "1-1.txt"), ("1", "1-2.txt"), ("1", "1-3.txt"),
                           ("20", "20-2.txt"), ("20", "20-3.txt")])
         self.assertTrue(all(r["实物图"] for r in rows))
-        self.assertEqual(rows[0]["颜色"], "#e01b24")
-        self.assertEqual(rows[3]["颜色"], "#e01b24")  # 每组从第一个颜色重新排
+        self.assertEqual(rows[0]["颜色"], "#e01b24")  # -1 红
+        self.assertEqual(rows[1]["颜色"], "#1a5fd0")  # -2 蓝
+        self.assertEqual(rows[2]["颜色"], "#0f9d58")  # -3 绿
+        # 20 组缺 -1：颜色仍按打点序号，20-2 蓝、20-3 绿，不按组内行序偏移
+        self.assertEqual(rows[3]["颜色"], "#1a5fd0")
+        self.assertEqual(rows[4]["颜色"], "#0f9d58")
 
     def test_refill_keeps_hand_edits_and_group_normalize(self):
         src = self.make_source()

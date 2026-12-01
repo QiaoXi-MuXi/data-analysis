@@ -1507,8 +1507,8 @@ def find_inputs(data_dir: Path, input_format="auto", samples=None):
     return discover_inputs(data_dir, input_format, samples)[0]
 
 
-def clean_output_directory(out_root: Path, input_dir: Path, preserve=()):
-    """核对边界并预检删除权限，再清空out内容；preserve中的一级子目录（历史归档）保留。不跟随任何链接。"""
+def out_clean_scope(out_root: Path, input_dir: Path, preserve=()):
+    """核对清理边界并列出将被删除的文件和子目录；只读，不删除、不创建任何内容。"""
     import os
     import stat
 
@@ -1531,8 +1531,7 @@ def clean_output_directory(out_root: Path, input_dir: Path, preserve=()):
     if source == resolved or source.is_relative_to(resolved) or resolved.is_relative_to(source):
         raise ValueError("输入目录与out不能重叠，已停止清理")
     if not root.exists():
-        root.mkdir()
-        return 0
+        return root, [], []
 
     files, directories = [], []
 
@@ -1555,6 +1554,33 @@ def clean_output_directory(out_root: Path, input_dir: Path, preserve=()):
                 raise ValueError(f"out中包含不支持的文件类型：{path}")
 
     collect(root)
+    return root, sorted(files), sorted(directories)
+
+
+def preview_clean_scope(out_root: Path, input_dir: Path, preserve=()):
+    """只读打印清理范围，供启动批处理在请求确认前展示。"""
+    root, files, directories = out_clean_scope(out_root, input_dir, preserve)
+    kept = ", ".join(preserve) if preserve else "无"
+    print(f"[清理预览] 目录: {root}")
+    print(f"  将删除 {len(files)} 个文件、{len(directories)} 个子目录；保留归档子目录: {kept}")
+    for path in files[:10]:
+        print(f"    - {path.relative_to(root)}")
+    if len(files) > 10:
+        print(f"    ... 其余 {len(files) - 10} 个文件")
+    for path in directories[:5]:
+        print(f"    - {path.relative_to(root)}\\")
+    print("  未删除、未创建任何文件；确认后加 --clean-out 才会清理。")
+    return len(files)
+
+
+def clean_output_directory(out_root: Path, input_dir: Path, preserve=()):
+    """核对边界并预检删除权限，再清空out内容；preserve中的一级子目录（历史归档）保留。不跟随任何链接。"""
+    import os
+
+    root, files, directories = out_clean_scope(out_root, input_dir, preserve)
+    if not root.exists():
+        root.mkdir()
+        return 0
     if os.name == "nt":
         # 在删除任何旧文件前，检查全部条目的DELETE权限与Windows共享锁。
         import ctypes
@@ -1588,7 +1614,11 @@ def main(argv=None):
     ap.add_argument("--selftest", action="store_true", help="运行合成数据自检")
     ap.add_argument("--groove-axis", choices=("auto", "horizontal", "vertical"), default="auto",
                     help="默认auto识别直槽并在物理XY中校正，沿槽X/法向Y；horizontal/vertical仅限制主方向，仍校正斜切")
-    ap.add_argument("--clean-out", action="store_true", help="写入结果前清空本模块 out/ 下的本次结果（out/runs 归档保留）；启动批处理自动启用")
+    ap.add_argument("--clean-out", action="store_true",
+                    help="显式授权清空本模块 out/ 下的旧结果（out/runs 归档保留）；默认不清空，"
+                         "启动批处理只在用户确认后传本参数")
+    ap.add_argument("--clean-preview", action="store_true",
+                    help="只读列出 --clean-out 将删除的文件与子目录，不改动任何文件")
     ap.add_argument("--xlsx", default=None, help="Excel 保存位置（默认脚本同级 out/results/groove_paper_results.xlsx）")
     ap.add_argument("--dy", type=float, default=None, help="原始Y步距（µm），在纵槽交换XY之前应用；TXT省略时按X步距假定；LSM省略时使用文件Y标定")
     ap.add_argument("--strip-width-um",type=float,default=STRIP_WIDTH_UM,help="平均剖面条带物理宽度µm，默认12.6")
@@ -1604,6 +1634,13 @@ def main(argv=None):
 
     here = Path(__file__).resolve().parent
     data_dir = Path(args.dir) if args.dir else here / "data"
+    if args.clean_preview:
+        try:
+            preview_clean_scope(here / "out", data_dir, preserve=("runs",))
+        except (OSError, ValueError) as exc:
+            print(f"[清理预览] 无法列出范围，已停止：{exc}")
+            return 5
+        return 0
     out_dir = Path(args.out) if args.out else here / "out" / "paper_v5"
     xlsx = Path(args.xlsx) if args.xlsx else here / "out" / "results" / "groove_paper_results.xlsx"
     # 先确认结果工作簿可写，避免分析并清理 out 之后才在写 Excel 时失败。

@@ -86,8 +86,8 @@ class StyleGuiTests(unittest.TestCase):
         window = Window(self.fixture_root())
         labels = [window.navigation.item(i).text() for i in range(window.navigation.count())]
         self.assertIn('sci-pic    SCI-Pic 学术绘图', labels)
-        self.assertEqual(window.stack.count(), 7)
-        window.navigation.setCurrentRow(5)
+        self.assertEqual(window.stack.count(), 8)
+        window.navigation.setCurrentRow(window.nav_targets.index('sci-pic'))
         self.assertIs(window.stack.currentWidget(), window.scipic_page)
         window.state_path = self.root / 'out' / 'gui' / 'state.json'
         window.save_state()

@@ -24,10 +24,12 @@ import argparse
 import concurrent.futures as cf
 import csv
 import glob
+import json
 import os
 import re
 import sys
 import time
+import warnings
 
 try:
     import numpy as np
@@ -58,6 +60,38 @@ AX_B = 1 - 943.0 / 1024.0
 AX_T = 1 - 4.0 / 1024.0
 
 FS = 13.0
+
+# Isolated mode (-I) removes this script's directory from sys.path, so insert
+# it explicitly before importing the local style adapter.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+try:
+    from _style_resolve import (
+        get_current as _style_current,
+        render_context as _render_context,
+        record_audit as _record_audit,
+    )
+except ImportError:  # pragma: no cover - helper ships with the P3 patch
+    def _style_current():
+        try:
+            from _style_resolve import get_current
+            return get_current()
+        except ImportError:
+            return None
+
+    def _record_audit(view, audit):
+        try:
+            from _style_resolve import record_audit
+            record_audit(view, audit)
+        except ImportError:
+            pass
+
+    @__import__("contextlib").contextmanager
+    def _render_context(state, font_fallback=None):
+        yield None
+
 LW_FRAME = 1.08
 LW_CURVE = 0.42
 TICK_LEN = 8.6
@@ -97,6 +131,82 @@ MIN_WIDTH_PTS = 2
 # 全部保留；取 2.5 时同样的数据会冒出 281 个标签，86% 落在 1200 cm-1 以上。
 AUTO_K_SIGMA = 5.5
 AUTO_PEAK_RATIO = 0.011
+
+
+def _style_for_render():
+    return _style_current()
+
+
+def _style_font(state, field=None):
+    if state is None:
+        return FONT
+    configured = state.value(field or "font", None)
+    return configured or FONT
+
+
+def _style_color(state, color):
+    if state is not None and state.uses("legend_text_color"):
+        raw = state.value("legend_text_color", None)
+        if isinstance(raw, str) and raw.startswith("#"):
+            return tuple(int(raw[i:i + 2], 16) / 255.0 for i in (1, 3, 5))
+    return color
+
+
+def _apply_grid(ax, state):
+    if state is not None and state.uses("grid_enabled") and state.value("grid_enabled", False):
+        color = state.value("grid_color", "#D9D9D9")
+        ax.grid(True, color=color, linewidth=0.6, alpha=0.7)
+        ax.set_axisbelow(True)
+
+
+def _legend_fontfamily(labels, state=None):
+    if state is None:
+        return FONT if all(str(s).isascii() for s in labels) else (CJK_FONT or FONT)
+    configured = _style_font(state)
+    if configured != FONT or state.uses("font"):
+        return configured
+    return FONT if all(str(s).isascii() for s in labels) else (CJK_FONT or FONT)
+
+
+def _legend_kwargs(ax, handles, labels, state, default_loc, default_font,
+                   default_color=BLACK, inside_kw=None, outside_kw=None,
+                   outside_override=None, **extra_kw):
+    style = state.legend(default_loc, default_font, default_color) if state else {
+        "loc": default_loc, "fontsize": default_font, "color": default_color,
+        "outside": False, "bbox": None,
+    }
+    if outside_override is not None:
+        style["outside"] = bool(outside_override)
+        style["bbox"] = (1.02, 1.0) if outside_override else None
+        if outside_override:
+            style["loc"] = "upper left"
+    kw = dict(frameon=False, fontsize=style["fontsize"],
+              prop={"family": _legend_fontfamily(labels, state)})
+    kw.update(extra_kw)
+    if style["outside"]:
+        kw.pop("loc", None)
+        kw["loc"] = "upper left"
+    kw.update(inside_kw or {})
+    if style["outside"]:
+        kw.update(outside_kw or {})
+        kw["bbox_to_anchor"] = style["bbox"]
+    legend = ax.legend(handles, labels, **kw)
+    for text in legend.get_texts():
+        text.set_color(_style_color(state, style["color"]))
+    return legend
+
+
+def _figure_dpi(state=None):
+    return int(state.value("dpi", DPI) if state else DPI)
+
+
+def _figure_size(width_px, height_px, state=None):
+    dpi = _figure_dpi(state)
+    return width_px / float(dpi), height_px / float(dpi)
+
+
+def _save_dpi(fig, state=None):
+    return int(state.value("dpi", fig.dpi) if state else fig.dpi)
 
 
 def pick_font():
@@ -294,45 +404,109 @@ def find_peaks(x, y, ys, h_min, max_labels=MAX_LABELS,
 
 # -------------------------------------------------------------------- figure
 def label_peaks(ax, fig, ax_rect, lo, hi, color, fs, items,
-                pad, stem_lo, stem_hi, step_up, levels=3):
+                pad, stem_lo, stem_hi, step_up, levels=3, state=None):
     """Leader line + value above each peak, shared by both figure types.
 
     items: [(centre, y at the peak), ...] already sorted left to right.
-    Offsets are passed in data units, so the caller keeps its own spacing style
-    (single plots use fractions of the y-span, stacked ones fractions of the
-    per-curve band). Labels closer than the text is wide step up a level instead
-    of being dropped, and labels near the frame edges align inward so the canvas
-    does not clip them.
 
-    levels: 错层用几档。默认 3 档; 拼图里谱少、同一条谱要标的峰又密, 3 档
-    会在第 4 个紧邻标签处绕回来压住第 1 个, 所以那边传更多的档数。
+    无样式配置（state is None）时沿用原始字宽估算与错层算法，保证 legacy 出图
+    像素不变；有样式配置时（P3.3–P3.5）先用 ``get_window_extent(renderer)``
+    量出标签在数据坐标下的真实边界，再按错层依次避让：同一档内仍与已放标签
+    横向相撞才升到下一档；各档都放不下的标签不再上图（导出峰表不受影响），
+    计入 ``dropped``。边界峰按真实边界改向内对齐，标签与引线保持 ``clip_on``，
+    不靠关闭裁剪把文字放出画布。
+
+    Returns an audit dict ``{requested, kept, dropped}``.
     """
-    fig_w, fig_h = fig.get_size_inches()
-    ax_w_pt = ax_rect[2] * fig_w * 72.0
-    text_w_pt = 0.62 * fs * 6.0               # "1281.79"
-    min_dx = text_w_pt / ax_w_pt * (hi - lo) * 1.20
+    audit = {"requested": len(items), "kept": 0, "dropped": 0,
+             "font_pt": round(float(fs), 3)}
+    if not items:
+        return audit
+    label_color = _style_color(state, color)
+    label_font = _style_font(state)
+    stem_lw = state.value("line_width_pt", LW_CURVE) if state else LW_CURVE
 
-    last_x, level = None, 0
+    if state is None:
+        # Legacy estimate path: keep the pre-P3 spacing/align decision byte-for-byte.
+        fig_w, fig_h = fig.get_size_inches()
+        ax_w_pt = ax_rect[2] * fig_w * 72.0
+        text_w_pt = 0.62 * fs * 6.0               # "1281.79"
+        min_dx = text_w_pt / ax_w_pt * (hi - lo) * 1.20
+        last_x, level = None, 0
+        for c, yp in items:
+            if last_x is not None and c - last_x < min_dx:
+                level = (level + 1) % levels
+            else:
+                level = 0
+            last_x = c
+            ha = "center"
+            if c - lo < 0.5 * min_dx:
+                ha = "left"
+            elif hi - c < 0.5 * min_dx:
+                ha = "right"
+            ax.plot([c, c], [yp + stem_lo, yp + stem_hi], color=label_color,
+                    lw=stem_lw, solid_capstyle="butt", zorder=3, clip_on=True)
+            ax.text(c, yp + pad + level * step_up, "%.2f" % c,
+                    color=label_color, fontsize=fs, fontfamily=label_font,
+                    ha=ha, va="bottom", zorder=4, clip_on=True)
+            audit["kept"] += 1
+        return audit
+
+    # Styled path: real measured extents, tiered avoidance, overflow dropped.
+    try:
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+    except Exception:
+        renderer = None
+    trans_inv = ax.transData.inverted() if renderer is not None else None
+
+    def measure(text_obj):
+        if renderer is None:
+            half = 0.62 * fs * 6.0 / 2.0
+            xc = text_obj.get_position()[0]
+            return xc - half, xc + half
+        bbox = text_obj.get_window_extent(renderer=renderer)
+        (x0, _), (x1, _) = trans_inv.transform(
+            [(bbox.x0, bbox.y0), (bbox.x1, bbox.y1)])
+        return x0, x1
+
+    placed = {tier: [] for tier in range(levels)}
+    edge_frac = 0.06 * (hi - lo)
+
     for c, yp in items:
-        if last_x is not None and c - last_x < min_dx:
-            level = (level + 1) % levels
-        else:
-            level = 0
-        last_x = c
-        ha = "center"
-        if c - lo < 0.5 * min_dx:
-            ha = "left"
-        elif hi - c < 0.5 * min_dx:
-            ha = "right"
-        ax.plot([c, c], [yp + stem_lo, yp + stem_hi], color=color, lw=LW_CURVE,
-                solid_capstyle="butt", zorder=3, clip_on=True)
-        ax.text(c, yp + pad + level * step_up, "%.2f" % c, color=color,
-                fontsize=fs, fontfamily=FONT, ha=ha, va="bottom", zorder=4,
-                clip_on=True)
+        text = "%.2f" % c
+        chosen = None
+        for tier in range(levels):
+            y_text = yp + pad + tier * step_up
+            ha = "left" if c - lo < edge_frac else (
+                "right" if hi - c < edge_frac else "center")
+            t = ax.text(c, y_text, text, color=label_color, fontsize=fs,
+                        fontfamily=label_font, ha=ha, va="bottom", zorder=4,
+                        clip_on=True)
+            x0, x1 = measure(t)
+            if x0 < lo or x1 > hi:
+                inward = "left" if c < (lo + hi) / 2 else "right"
+                if inward != ha:
+                    t.set_ha(inward)
+                    x0, x1 = measure(t)
+            clash = any(not (x1 < px0 or x0 > px1) for px0, px1 in placed[tier])
+            if not clash:
+                chosen = (tier, t, (x0, x1))
+                break
+            t.remove()
+        if chosen is None:
+            audit["dropped"] += 1
+            continue
+        tier, kept_text, box = chosen
+        placed[tier].append(box)
+        audit["kept"] += 1
+        ax.plot([c, c], [yp + stem_lo, yp + stem_hi], color=label_color,
+                lw=stem_lw, solid_capstyle="butt", zorder=3, clip_on=True)
+    return audit
 
 
 def style_axes(ax, fig, lo, hi, y_numbers=True, y_ticks=True,
-               ytick_x=YTICK_X, xl_pos=XL_POS):
+               ytick_x=YTICK_X, xl_pos=XL_POS, state=None):
     """House-style frame, ticks and axis labels. The caller sets the y limits."""
     ax.set_xlim(lo, hi)
 
@@ -341,15 +515,19 @@ def style_axes(ax, fig, lo, hi, y_numbers=True, y_ticks=True,
     ax.xaxis.set_major_locator(MultipleLocator(step))
     ax.yaxis.set_major_locator(MaxNLocator(nbins=6, steps=[1, 2, 2.5, 3, 5, 10]))
 
+    frame_lw = state.value("axis_line_width_pt", LW_FRAME) if state else LW_FRAME
+    text_color = _style_color(state, BLACK)
+    axis_font = _style_font(state)
+    tick_fs = state.value("tick_font_size_pt", FS) if state else FS
     for sp in ax.spines.values():
-        sp.set_linewidth(LW_FRAME)
-        sp.set_color(BLACK)
+        sp.set_linewidth(frame_lw)
+        sp.set_color(text_color)
 
     ax.tick_params(axis="x", which="major", direction="inout", length=TICK_LEN,
-                   width=LW_FRAME, color=BLACK, labelsize=FS, pad=2.0,
+                   width=frame_lw, color=text_color, labelsize=tick_fs, pad=2.0,
                    top=False, bottom=True)
     ax.tick_params(axis="y", which="major", direction="inout", length=TICK_LEN,
-                   width=LW_FRAME, color=BLACK, labelleft=False,
+                   width=frame_lw, color=text_color, labelleft=False,
                    right=False, left=y_ticks)
     # 刻度标签的字体和颜色由 rcParams 统一给（font.family 已是 FONT，刻度默认
     # 黑色），不必逐个取回标签对象：get_xticklabels() 会为每个标签重新量一次
@@ -376,19 +554,33 @@ def style_axes(ax, fig, lo, hi, y_numbers=True, y_ticks=True,
             if not (ylo <= val <= yhi):
                 continue
             ax.text(ytick_x, val, "%d" % round(val), transform=ytrans, rotation=90,
-                    rotation_mode="anchor", ha="center", va="center", fontsize=FS,
-                    fontfamily=FONT, color=BLACK, zorder=3)
+                    rotation_mode="anchor", ha="center", va="center",
+                    fontsize=tick_fs, fontfamily=axis_font, color=text_color,
+                    zorder=3)
 
-    ax.set_xlabel("rel. 1/cm", fontsize=FS, fontfamily=FONT, color=BLACK, labelpad=0,
-                  ha="center", va="center", rotation_mode="anchor")
-    ax.set_ylabel("CCD cts", fontsize=FS, fontfamily=FONT, color=BLACK, labelpad=0,
-                  ha="center", va="center", rotation_mode="anchor")
+    axis_fs = state.value("axis_title_font_size_pt", FS) if state else FS
+    ax.set_xlabel("rel. 1/cm", fontsize=axis_fs, fontfamily=axis_font,
+                  color=text_color, labelpad=0, ha="center", va="center",
+                  rotation_mode="anchor")
+    ax.set_ylabel("CCD cts", fontsize=axis_fs, fontfamily=axis_font,
+                  color=text_color, labelpad=0, ha="center", va="center",
+                  rotation_mode="anchor")
     ax.xaxis.set_label_coords(xl_pos[0], xl_pos[1], transform=fig.transFigure)
     ax.yaxis.set_label_coords(YL_POS[0], YL_POS[1], transform=fig.transFigure)
+    _apply_grid(ax, state)
 
 
-def render(x, y, peaks, out_path, xlim=None, centers=None, normalize=False):
+def render(x, y, peaks, out_path, xlim=None, centers=None, normalize=False,
+           state=None):
     """centers: 峰位, 由调用方算好传进来; 不给就自己算 (会重复做高斯拟合)."""
+    state = _style_for_render() if state is None else state
+    if state is not None:
+        with _render_context(state):
+            return _render_impl(x, y, peaks, out_path, xlim, centers, normalize, state)
+    return _render_impl(x, y, peaks, out_path, xlim, centers, normalize, state)
+
+
+def _render_impl(x, y, peaks, out_path, xlim, centers, normalize, state):
     if normalize:
         # 单图跟着 Excel 的 normalize 走, 同一个文件的两张图纵轴才对得上
         span = float(y.max() - y.min())
@@ -396,11 +588,14 @@ def render(x, y, peaks, out_path, xlim=None, centers=None, normalize=False):
     ymin, ymax = float(y.min()), float(y.max())
     span = max(ymax - ymin, 1e-9)
 
-    fig = plt.figure(figsize=(FIG_W, FIG_H), dpi=DPI, facecolor="white")
+    fig = plt.figure(figsize=_figure_size(PX_W, PX_H, state),
+                     dpi=_figure_dpi(state), facecolor="white")
     rect = [AX_L, AX_B, AX_R - AX_L, AX_T - AX_B]
     ax = fig.add_axes(rect)
 
-    ax.plot(x, y, color=RED, lw=LW_CURVE, solid_joinstyle="miter",
+    ax.plot(x, y, color=_style_color(state, RED),
+            lw=state.value("line_width_pt", LW_CURVE) if state else LW_CURVE,
+            solid_joinstyle="miter",
             solid_capstyle="butt", antialiased=False, zorder=2)
 
     # Pin the axis to the requested window rather than the data extent: the first
@@ -413,9 +608,12 @@ def render(x, y, peaks, out_path, xlim=None, centers=None, normalize=False):
         lo = float(xlim[0]) if xlim[0] is not None else float(x[0])
         hi = float(xlim[1]) if xlim[1] is not None else float(x[-1])
     ax.set_ylim(ymin - 0.02 * span, ymax + 0.20 * span)
-    style_axes(ax, fig, lo, hi, y_numbers=not normalize, y_ticks=not normalize)
+    style_axes(ax, fig, lo, hi, y_numbers=not normalize,
+               y_ticks=not normalize, state=state)
     if normalize:
-        ax.set_ylabel("norm.", fontsize=FS, fontfamily=FONT, color=BLACK,
+        ax.set_ylabel("norm.", fontsize=state.value("axis_title_font_size_pt", FS)
+                      if state else FS, fontfamily=_style_font(state),
+                      color=_style_color(state, BLACK),
                       labelpad=0, ha="center", va="center", rotation_mode="anchor")
         ax.yaxis.set_label_coords(YL_POS[0], YL_POS[1], transform=fig.transFigure)
 
@@ -423,11 +621,13 @@ def render(x, y, peaks, out_path, xlim=None, centers=None, normalize=False):
         ys = smooth(y)
         centers = [peak_center(x, y, ys, i) for _, i, _ in peaks]
     items = sorted((centers[k], float(y[i])) for k, (_, i, _) in enumerate(peaks))
-    label_peaks(ax, fig, rect, lo, hi, RED, FS, items,
-                pad=PAD_TEXT * span, stem_lo=STEM_LO * span,
-                stem_hi=STEM_HI * span, step_up=0.14 * span)
+    peak_font, peak_min = state.peak_sizes(FS, 8.0) if state else (FS, 8.0)
+    _record_audit("single", label_peaks(
+        ax, fig, rect, lo, hi, _style_color(state, RED), peak_font, items,
+        pad=PAD_TEXT * span, stem_lo=STEM_LO * span,
+        stem_hi=STEM_HI * span, step_up=0.14 * span, state=state))
 
-    save_figure(fig, out_path)
+    save_figure(fig, out_path, state=state)
     plt.close(fig)
 
 
@@ -554,7 +754,7 @@ def resolve_src(src, name):
     return path
 
 
-def render_stack(rows, det, out_path, xlim=None):
+def render_stack(rows, det, out_path, xlim=None, state=None):
     """Draw every row on one axis, each curve offset above the previous one.
 
     det comes from render_one: the windowed data and every detected peak, so the
@@ -563,6 +763,14 @@ def render_stack(rows, det, out_path, xlim=None):
     threshold keeps its "counts" meaning; the label is placed at the
     offset+normalised position of the same point.
     """
+    state = _style_for_render() if state is None else state
+    if state is not None:
+        with _render_context(state):
+            return _render_stack_impl(rows, det, out_path, xlim, state)
+    return _render_stack_impl(rows, det, out_path, xlim, state)
+
+
+def _render_stack_impl(rows, det, out_path, xlim, state):
     curves = []
     for r, d in zip(rows, det):
         y = d["y"]
@@ -598,12 +806,38 @@ def render_stack(rows, det, out_path, xlim=None):
 
     n = len(curves)
     # 谱越多画布越高：固定的 1024 px 塞十几条谱，标注必然糊成一片
+    dpi = _figure_dpi(state)
     px_h = max(PX_H, 300 + 62 * n)
-    fig_h = px_h / float(DPI)
-    # 图例条目多了放不进框里，改到右侧框外，并相应加宽画布
-    legend_out = n > 10
-    fig_w = FIG_W + (2.6 if legend_out else 0.0)
-    fig = plt.figure(figsize=(fig_w, fig_h), dpi=DPI, facecolor="white")
+    fig_h = px_h / float(dpi)
+    # 默认图例移到坐标轴外右侧并预留带宽，避免平直尾段穿过图例文字；
+    # 只有用户在样式表里显式指定 legend_location（如 upper right 框内）才跟随。
+    legend_out = True
+    if state and state.uses("legend_location"):
+        legend_out = state.legend("upper right")["outside"]
+
+    leg_font = (state.value("legend_font_size_pt", FS) if state else FS)
+    if n > 10 and not (state and state.uses("legend_font_size_pt")):
+        leg_font = FS * 0.85
+    labels = []
+    for r, (_, path, *_rest) in zip(rows, curves):
+        labels.append((r["label"] or
+                       os.path.splitext(os.path.basename(path))[0]).replace("|", "\n"))
+
+    fig = plt.figure(figsize=(FIG_W + 2.6, fig_h), dpi=dpi, facecolor="white")
+    band_in = 0.0
+    if legend_out:
+        # 用真实文字边界量最长图例条目，按实测宽度预留固定带宽（不用 tight bbox）。
+        from matplotlib.text import Text
+        renderer = fig.canvas.get_renderer()
+        max_px = 0.0
+        for lab in labels:
+            probe = Text(0, 0, lab, fontsize=leg_font)
+            probe.set_figure(fig)
+            max_px = max(max_px, probe.get_window_extent(renderer=renderer).width)
+        band_in = max(2.6, max_px / float(dpi) + 0.45)
+    fig_w = FIG_W + band_in
+    fig.set_size_inches(fig_w, fig_h)
+    px_w, px_h = round(fig_w * dpi), round(fig_h * dpi)
     ax_rect = [AX_L * FIG_W / fig_w, AX_B,
                (AX_R - AX_L) * FIG_W / fig_w, AX_T - AX_B]
     ax = fig.add_axes(ax_rect)
@@ -612,7 +846,8 @@ def render_stack(rows, det, out_path, xlim=None):
     # 间距也跟着字走，不会像固定比例那样在密集排布下压成一团
     ax_h_pt = ax_rect[3] * fig_h * 72.0
     band_pt = ax_h_pt / (n * (1.0 + gap / max(spans)))
-    fs_peak = max(5.0, min(FS * 0.92, 0.55 * band_pt))
+    peak_font, peak_min = state.peak_sizes(FS, 8.0) if state else (FS, 8.0)
+    fs_peak = max(peak_min, min(peak_font * 0.92, 0.55 * band_pt))
     label_h = fs_peak / ax_h_pt * span_y        # 一行字在 y 方向占多少
     pad = 0.40 * label_h
     stem_lo, stem_hi = 0.15 * label_h, 1.05 * label_h
@@ -620,14 +855,18 @@ def render_stack(rows, det, out_path, xlim=None):
     # 谱多的时候每条只标最高的几个，标满 8 个纯属互相遮挡
     max_labels = 8 if n <= 6 else (5 if n <= 12 else 3)
 
-    handles, labels = [], []
+    lfont = None
+    leg_default = dict(frameon=False, handlelength=2.2, handletextpad=0.6,
+                       labelspacing=0.5 if n <= 10 else 0.35)
+
+    handles = []
     for k, ((r, path, x, y, y_raw), off) in enumerate(zip(curves, offs)):
-        color = STACK_COLORS[k % len(STACK_COLORS)]
-        ln, = ax.plot(x, y + off, color=color, lw=1.15, antialiased=True,
+        color = state.series_color(k, STACK_COLORS) if state else STACK_COLORS[k % len(STACK_COLORS)]
+        ln, = ax.plot(x, y + off, color=color,
+                      lw=state.value("line_width_pt", 1.15) if state else 1.15,
+                      antialiased=True,
                       solid_capstyle="round", zorder=2)
         handles.append(ln)
-        labels.append((r["label"] or
-                       os.path.splitext(os.path.basename(path))[0]).replace("|", "\n"))
 
         # 峰已经在上一步按文件并行检测过了, 这里只按谱条数截到最高的几个:
         # 谱多时标满 10 个纯属互相遮挡。
@@ -641,9 +880,15 @@ def render_stack(rows, det, out_path, xlim=None):
                 centers = [centers[q] for q in top]
             items = sorted((centers[q], float(y[idx[peaks[q][1]]]) + off)
                            for q in range(len(peaks)))
-            label_peaks(ax, fig, ax_rect, lo, hi, color, fs_peak, items,
-                        pad=pad, stem_lo=stem_lo, stem_hi=stem_hi,
-                        step_up=step_up)
+            aud = label_peaks(
+                ax, fig, ax_rect, lo, hi, color, fs_peak, items,
+                pad=pad, stem_lo=stem_lo, stem_hi=stem_hi,
+                step_up=step_up, state=state)
+            aud["canvas_px"] = [px_w, px_h]
+            aud["canvas_in"] = [round(fig_w, 3), round(fig_h, 3)]
+            aud["legend"] = "outside right" if legend_out else "inside upper right"
+            aud["legend_font_pt"] = leg_font
+            _record_audit("stack", aud)
 
     ax.set_ylim(y0 - 0.05 * span_y, y1 + 0.12 * span_y)
     # Normalised curves have no counts to report, so the y numbers are dropped
@@ -653,35 +898,31 @@ def render_stack(rows, det, out_path, xlim=None):
     ytick_x = ax_rect[0] - 0.0055 if legend_out else YTICK_X
     xl_pos = (ax_rect[0] + 0.5 * ax_rect[2], XL_POS[1]) if legend_out else XL_POS
     style_axes(ax, fig, lo, hi, y_numbers=y_numbers, y_ticks=y_numbers,
-               ytick_x=ytick_x, xl_pos=xl_pos)
-    if y_numbers:
-        ax.set_ylabel("CCD cts", fontsize=FS, fontfamily=FONT, color=BLACK,
-                      labelpad=0, ha="center", va="center", rotation_mode="anchor")
-    else:
-        ax.set_ylabel("norm.", fontsize=FS, fontfamily=FONT, color=BLACK,
-                      labelpad=0, ha="center", va="center", rotation_mode="anchor")
+               ytick_x=ytick_x, xl_pos=xl_pos, state=state)
+    axis_fs = state.value("axis_title_font_size_pt", FS) if state else FS
+    axis_text = "CCD cts" if y_numbers else "norm."
+    ax.set_ylabel(axis_text, fontsize=axis_fs, fontfamily=_style_font(state),
+                  color=_style_color(state, BLACK), labelpad=0,
+                  ha="center", va="center", rotation_mode="anchor")
     ax.yaxis.set_label_coords(YL_POS[0], YL_POS[1], transform=fig.transFigure)
 
-    # 图例：条目少放框内右上角，多了移到框外右侧，否则会溢出画布
-    lfont = FONT if all(s.isascii() for s in labels) else (CJK_FONT or FONT)
-    leg_kw = dict(frameon=False, handlelength=2.2, handletextpad=0.6,
-                  labelspacing=0.5 if n <= 10 else 0.35,
-                  fontsize=FS if n <= 10 else max(7.5, FS * 0.85))
-    if legend_out:
-        leg = ax.legend(handles, labels, loc="upper left",
-                        bbox_to_anchor=(1.02, 1.0), borderaxespad=0.0, **leg_kw)
-    else:
-        leg = ax.legend(handles, labels, loc="upper right",
-                        borderaxespad=0.35, **leg_kw)
+    # 图例：默认框外右侧（画布已预留带宽）；用户显式指定位置时跟随。
+    lfont = _legend_fontfamily(labels, state)
+    leg = _legend_kwargs(ax, handles, labels, state,
+                         "upper left" if legend_out else "upper right",
+                         leg_font,
+                         BLACK, inside_kw=dict(borderaxespad=0.35),
+                         outside_kw=dict(borderaxespad=0.0),
+                         outside_override=legend_out, **leg_default)
     for txt in leg.get_texts():
         txt.set_fontfamily(lfont)
-        txt.set_color(BLACK)
+        txt.set_color(_style_color(state, BLACK))
 
-    save_figure(fig, out_path)
+    save_figure(fig, out_path, state=state)
     plt.close(fig)
 
 
-def save_figure(fig, out_path, attempts=3, compress_level=1):
+def save_figure(fig, out_path, attempts=3, compress_level=1, state=None):
     """Write the png through a temp file, retrying a few times.
 
     Saving straight onto the target is fragile on Windows: an antivirus or sync
@@ -698,7 +939,7 @@ def save_figure(fig, out_path, attempts=3, compress_level=1):
     pil_kw = {"compress_level": compress_level}
     for n in range(attempts):
         try:
-            fig.savefig(tmp, dpi=DPI, facecolor="white", format="png",
+            fig.savefig(tmp, dpi=_save_dpi(fig, state), facecolor="white", format="png",
                         pil_kwargs=pil_kw)
             os.replace(tmp, out_path)
             return
@@ -711,7 +952,7 @@ def save_figure(fig, out_path, attempts=3, compress_level=1):
             time.sleep(0.4 * (n + 1))
     # last resort: write straight at the target, so a stuck rename does not cost
     # the figure
-    fig.savefig(out_path, dpi=DPI, facecolor="white", format="png",
+    fig.savefig(out_path, dpi=_save_dpi(fig, state), facecolor="white", format="png",
                 pil_kwargs=pil_kw)
 
 
@@ -760,6 +1001,50 @@ def load_txt(path):
     if a.shape[1] < 2:
         raise ValueError("need at least two columns")
     return a[:, 0].astype(float), a[:, 1].astype(float)
+
+
+def x_extent(path):
+    """只读首列取一条谱的波数范围; 比整表 loadtxt 快, 空行/注释直接跳过。"""
+    lo = hi = None
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line[0] in "#;":
+                continue
+            try:
+                value = float(line.split()[0])
+            except (ValueError, IndexError):
+                continue
+            lo = value if lo is None or value < lo else lo
+            hi = value if hi is None or value > hi else hi
+    if lo is None or not hi > lo:
+        raise ValueError("no numeric wavenumber column")
+    return lo, hi
+
+
+def auto_window(paths):
+    """无参数单谱模式的默认窗口: 所有输入的公共波数范围。
+
+    取交集保证每条谱在窗口内都有实测点, 不外推。交集窄到无法出图时退回
+    并集, 由调用方按每条谱的实际点数决定是否跳过。
+    """
+    spans = [x_extent(path) for path in paths]
+    lo = max(span[0] for span in spans)
+    hi = min(span[1] for span in spans)
+    if hi > lo:
+        return lo, hi, "intersection"
+    return min(span[0] for span in spans), max(span[1] for span in spans), "union"
+
+
+def write_run_summary(out_dir, payload):
+    """把本次实际采用的模式与参数写到 out/run_summary.json, 供复核。"""
+    path = os.path.join(out_dir, "run_summary.json")
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.replace(temporary, path)
+    return path
 
 
 def warm():
@@ -811,7 +1096,8 @@ def render_one(job):
     窗口内点数不足 8 个时不画图 (n 会小于 8), 由调用方决定怎么报。
     """
     (path, win_lo, win_hi, shift, do_peaks, thr, max_labels,
-     out_path, normalize, xlim, zero_guard) = job
+     out_path, normalize, xlim, zero_guard) = job[:11]
+    state = job[11] if len(job) > 11 else _style_for_render()
     try:
         x, y = load_txt(path)
     except Exception as exc:
@@ -838,11 +1124,12 @@ def render_one(job):
     if out_path is not None and len(xw) >= 8:
         try:
             render(xw, yw, peaks, out_path, xlim=xlim, centers=centers,
-                   normalize=normalize)
+                   normalize=normalize, state=state)
         except OSError as exc:
             werr = str(exc)
-    return {"path": path, "n": len(xw), "x": xw, "y": yw, "peaks": peaks,
-            "centers": centers, "err": None, "werr": werr}
+    return {"path": path, "out": out_path, "n": len(xw), "x": xw, "y": yw,
+            "xw": xw, "yw": yw, "peaks": peaks, "centers": centers,
+            "normalize": normalize, "err": None, "werr": werr}
 
 
 def run_jobs(jobs, pool=None):
@@ -887,6 +1174,12 @@ def prepare_out(out_dir):
 
 def main(argv=None):
     here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    single = "--single" in argv
+    if single:
+        argv.remove("--single")
     ap = argparse.ArgumentParser(description="Plot Raman spectra over a window.")
     ap.add_argument("--xmin", type=float, default=None, help="left edge, cm-1")
     ap.add_argument("--xmax", type=float, default=None, help="right edge, cm-1")
@@ -897,9 +1190,21 @@ def main(argv=None):
     ap.add_argument("--shift", type=float, default=0.0,
                     help="peak-position correction in cm-1: every wavenumber is "
                          "moved by this amount, positive to the right")
+    ap.add_argument("--auto-window", action="store_true",
+                    help="single mode without --xmin/--xmax: use the common "
+                         "wavenumber range of the inputs as the window instead of "
+                         "stopping at a prompt")
     ap.add_argument("--zero-guard", type=float, default=ZERO_GUARD,
                     help="ignore peaks within this half-width (cm-1) of the "
                          "laser line at zero; 0 disables the guard")
+    ap.add_argument("--style", default=None,
+                    help="optional workbook with additive style sheets")
+    ap.add_argument("--style-set", action="append", default=[], metavar="KEY=VALUE",
+                    help="highest-precedence style override; may be repeated")
+    ap.add_argument("--style-strict", action="store_true",
+                    help="turn unknown style parameters into errors")
+    ap.add_argument("--single", action="store_true",
+                    help="render one spectrum directly, without a stack workbook")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--stack", default=None,
                       help="xlsx listing spectra to stack on one figure; each row "
@@ -923,9 +1228,62 @@ def main(argv=None):
                     help="output folder; default: out/single, out/stack, out/compare "
                          "or out/montage according to the selected mode")
     args = ap.parse_args(argv)
+    if args.auto_window and (args.stack or args.compare
+                             or args.montage is not None
+                             or args.batch_display is not None
+                             or single):
+        print("ERROR: --auto-window 只用于单谱模式", file=sys.stderr)
+        return 2
     if args.out is None:
         args.out = default_out_dir(here, args.compare, args.stack,
                                    args.montage, args.batch_display)
+    from _style_resolve import (configure_style, parse_cli_settings,
+                                persist_current_config)
+    try:
+            configure_style(args.style, parse_cli_settings(args.style_set), args.out,
+                        strict=args.style_strict,
+                        row_keys=[args.stack, args.montage, args.batch_display,
+                                  args.compare])
+    except Exception as exc:
+        print("ERROR: style configuration: %s" % exc, file=sys.stderr)
+        return 2
+
+    if single:
+        if not args.src:
+            print("ERROR: --single requires --src", file=sys.stderr)
+            return 2
+        sources = []
+        if os.path.isdir(args.src):
+            for name in sorted(os.listdir(args.src)):
+                if name.lower().endswith(".txt"):
+                    sources.append(os.path.join(args.src, name))
+        elif os.path.isfile(args.src):
+            sources = [args.src]
+        if not sources:
+            print("ERROR: no .txt spectra under %s" % args.src, file=sys.stderr)
+            return 1
+        os.makedirs(args.out, exist_ok=True)
+        try:
+            details = [(path, None, None, 0.0, True, args.height,
+                        int(MAX_LABELS) if str(MAX_LABELS).isdigit() else None,
+                        os.path.join(args.out, safe_stem(
+                            os.path.splitext(os.path.basename(path))[0]) + ".png"),
+                        None, None, None, None, _style_for_render())
+                       for path in sources]
+            results = run_jobs(details, None)
+            for detail in results:
+                if detail["err"]:
+                    print("ERROR: %s: %s" % (detail["path"], detail["err"]),
+                          file=sys.stderr)
+                    return 1
+                render(detail["xw"], detail["yw"], detail["peaks"],
+                       detail["out"], xlim=None, centers=detail["centers"],
+                       normalize=detail["normalize"], state=_style_for_render())
+            persist_current_config(args.out)
+            return 0
+        except (OSError, ValueError, RuntimeError) as exc:
+            print("ERROR: %s" % exc, file=sys.stderr)
+            return 1
 
     if args.batch_display is not None:
         if (args.xmin is None) != (args.xmax is None):
@@ -935,8 +1293,12 @@ def main(argv=None):
             if here not in sys.path:
                 sys.path.insert(0, here)
             from batch_display_runner import run_batch_display
-            return run_batch_display(args.batch_display or None, args.src, args.out,
-                                     xmin=args.xmin, xmax=args.xmax)
+            print("[Raman] 模式=批次展示  配置=%s  输出=%s"
+                  % (args.batch_display or "自动发现", args.out))
+            rc = run_batch_display(args.batch_display or None, args.src, args.out,
+                                   xmin=args.xmin, xmax=args.xmax)
+            persist_current_config(args.out)
+            return rc
         except (OSError, ValueError) as exc:
             print("ERROR: %s" % exc, file=sys.stderr)
             return 1
@@ -949,10 +1311,14 @@ def main(argv=None):
             if here not in sys.path:
                 sys.path.insert(0, here)
             from raman_montage import run_montage
-            return run_montage(args.montage or None, args.src, args.out,
-                               xmin=args.xmin, xmax=args.xmax,
-                               height=args.height, shift=args.shift,
-                               zero_guard=args.zero_guard)
+            print("[Raman] 模式=拼图  配置=%s  输出=%s"
+                  % (args.montage or "自动匹配", args.out))
+            rc = run_montage(args.montage or None, args.src, args.out,
+                             xmin=args.xmin, xmax=args.xmax,
+                             height=args.height, shift=args.shift,
+                             zero_guard=args.zero_guard)
+            persist_current_config(args.out)
+            return rc
         except (OSError, ValueError) as exc:
             print("ERROR: %s" % exc, file=sys.stderr)
             return 1
@@ -965,16 +1331,18 @@ def main(argv=None):
             if here not in sys.path:
                 sys.path.insert(0, here)
             from compare_runner import run_compare
-            return run_compare(args.compare, args.src, args.out,
-                               xmin=args.xmin, xmax=args.xmax)
+            print("[Raman] 模式=基准对比  配置=%s  输出=%s" % (args.compare, args.out))
+            rc = run_compare(args.compare, args.src, args.out,
+                             xmin=args.xmin, xmax=args.xmax)
+            persist_current_config(args.out)
+            return rc
         except (OSError, ValueError) as exc:
             print("ERROR: %s" % exc, file=sys.stderr)
             return 1
 
     if args.stack:
+        from _style_resolve import get_current as _style_get_current
         warn_if_excel_open(args.stack)
-        # 先拉 worker 再读表: 子进程导入 numpy/matplotlib (~0.4 s) 正好被下面的
-        # openpyxl 导入和读表 (~0.2 s) 盖住, 否则这段时间纯等。池建不起来就串行。
         pool = start_pool()
         try:
             try:
@@ -986,9 +1354,11 @@ def main(argv=None):
                 window = (args.xmin, args.xmax)
             prepare_out(args.out)
             out_path = os.path.join(args.out, "stack.png")
+            print("[Raman] 模式=堆叠  配置=%s  曲线=%d  区间=%s  输出=%s"
+                  % (args.stack, len(rows),
+                     ("%.2f..%.2f cm-1" % window) if window else "每条谱自身范围",
+                     args.out))
 
-            # 读文件、找峰、画单谱图三件事都只依赖一个文件, 合成一个任务按文件
-            # 并行; 合并图直接复用返回的曲线和峰, 不重算。
             stems, jobs = [], []
             for r in rows:
                 path = resolve_src(args.src, r["file"])
@@ -996,8 +1366,6 @@ def main(argv=None):
                     print("ERROR: no such file: %s" % path, file=sys.stderr)
                     return 1
                 thr = r["height"] if r["height"] is not None else args.height
-                # 表里写的是子目录相对路径时，单图文件名带上前缀，
-                # 否则 1100 与 1210 里的 1-1.png 会互相覆盖
                 if os.path.isabs(r["file"]):
                     stem = safe_stem(os.path.splitext(
                         os.path.basename(r["file"]))[0])
@@ -1010,7 +1378,8 @@ def main(argv=None):
                              window[1] if window else None,
                              0.0, r["peaks"], thr, MAX_LABELS,
                              os.path.join(args.out, stem + ".png"),
-                             r["normalize"], window, args.zero_guard))
+                             r["normalize"], window, args.zero_guard,
+                             _style_get_current()))
             det = run_jobs(jobs, pool)
         finally:
             if pool is not None:
@@ -1021,14 +1390,14 @@ def main(argv=None):
                 print("ERROR: %s: %s" % (d["path"], d["err"]), file=sys.stderr)
                 return 1
         try:
-            render_stack(rows, det, out_path, xlim=window)
+            render_stack(rows, det, out_path, xlim=window,
+                         state=_style_get_current())
         except (OSError, ValueError) as exc:
             print("ERROR: %s" % exc, file=sys.stderr)
             return 1
         print("stacked %d curve(s) -> %s" % (len(rows), out_path))
+        persist_current_config(args.out)
 
-        # 单图只有一条谱, 按单谱标准标: 最多 MAX_LABELS 个峰、正常字号、
-        # 纵轴留 counts, 不套用堆叠图那套自适应缩减。
         made, failed = 0, []
         for stem, d in zip(stems, det):
             if d["n"] < 8:
@@ -1049,42 +1418,55 @@ def main(argv=None):
             print("\n%d file(s) could not be written:" % len(failed))
             for nm, msg in failed:
                 print("  %s: %s" % (nm, msg))
-            # 2 = 缺几张图但其余正常, 1 = 一张都没写出来
             return 2 if made else 1
         return 0
 
     if args.xmin is None or args.xmax is None:
-        print("ERROR: --xmin and --xmax are required without --stack", file=sys.stderr)
-        return 2
-    if args.xmax <= args.xmin:
-        print("ERROR: --xmax must be greater than --xmin", file=sys.stderr)
-        return 2
+        if args.xmin is not None or args.xmax is not None or not args.auto_window:
+            print("ERROR: --xmin 与 --xmax 须同时给出；单谱模式加 --auto-window "
+                  "可直接用输入数据范围", file=sys.stderr)
+            return 2
 
     files = sorted(glob.glob(os.path.join(args.src, "*.txt")),
                    key=lambda path: natural_key(os.path.basename(path)))
     if not files:
         print("ERROR: no .txt files in %s" % args.src, file=sys.stderr)
         return 1
+    if args.xmin is None:
+        try:
+            args.xmin, args.xmax, window_source = auto_window(files)
+        except (OSError, ValueError) as exc:
+            print("ERROR: 无法从输入读取波数范围: %s" % exc, file=sys.stderr)
+            return 1
+    else:
+        window_source = "cli"
+    if args.xmax <= args.xmin:
+        print("ERROR: 区间上界必须大于下界 (%.2f .. %.2f)"
+              % (args.xmin, args.xmax), file=sys.stderr)
+        return 2
     prepare_out(args.out)
 
-    # 先把 worker 拉起来不等待: 子进程导入 numpy/matplotlib 的 0.4 s 正好被
-    # 下面的读文件和峰检测盖住, 否则并行省下的时间会被进程启动吃掉一半。
+    thr_text = ("H >= %g counts" % args.height if args.height is not None else
+                "自适应 max(5.5 sigma, 最强峰 1.1%)")
+    print("[Raman] 模式=单谱  样本=%d  区间=%.2f..%.2f cm-1 (%s)  "
+          "峰高阈值=%s  峰位校正=%+.1f  激光线排除=%g  输出=%s"
+          % (len(files), args.xmin, args.xmax,
+             "数据范围交集" if window_source == "intersection" else
+             "数据范围并集" if window_source == "union" else "命令行指定",
+             thr_text, args.shift, args.zero_guard, args.out))
+
     pool = start_pool()
     if args.shift:
         print("peak-position correction: %+.1f cm-1" % args.shift)
 
-    # Peak-position correction. The requested window is expressed in corrected
-    # wavenumbers, so the same stretch of raw data is the window shifted the
-    # other way; adding the shift back afterwards makes the axis, the labels and
-    # the exported table all read in corrected wavenumbers while the axis still
-    # runs exactly from --xmin to --xmax.
     lo = args.xmin - args.shift
     hi = args.xmax - args.shift
     jobs = [(path, lo, hi, args.shift, True, args.height, MAX_LABELS,
              os.path.join(args.out,
                           safe_stem(os.path.splitext(os.path.basename(path))[0])
                           + ".png"),
-             False, (args.xmin, args.xmax), args.zero_guard) for path in files]
+             False, (args.xmin, args.xmax), args.zero_guard,
+             _style_for_render()) for path in files]
     try:
         res = run_jobs(jobs, pool)
     finally:
@@ -1094,14 +1476,17 @@ def main(argv=None):
     rows = []
     made = 0
     failed = []
+    skipped = []
     for path, d in zip(files, res):
         name = os.path.splitext(os.path.basename(path))[0]
         if d["err"]:
+            skipped.append([name, d["err"]])
             print("  skip %s: %s" % (name, d["err"]))
             continue
         if d["n"] < 8:
-            print("  skip %s: only %d points in [%g, %g] (raw %g..%g)"
-                  % (name, d["n"], args.xmin, args.xmax, lo, hi))
+            message = ("only %d points in [%g, %g]" % (d["n"], args.xmin, args.xmax))
+            skipped.append([name, message])
+            print("  skip %s: %s (raw %g..%g)" % (name, message, lo, hi))
             continue
         if d["werr"]:
             failed.append((name, d["werr"]))
@@ -1126,14 +1511,30 @@ def main(argv=None):
         print("\npeak table -> %s" % csv_path)
 
     print("\n%d figure(s) -> %s" % (made, args.out))
+    persist_current_config(args.out)
+    summary_path = write_run_summary(args.out, {
+        "mode": "single",
+        "generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "src": args.src,
+        "out": args.out,
+        "window_cm-1": [args.xmin, args.xmax],
+        "window_source": window_source,
+        "height": args.height,
+        "height_source": "cli" if args.height is not None else "adaptive",
+        "shift_cm-1": args.shift,
+        "zero_guard_cm-1": args.zero_guard,
+        "inputs": len(files),
+        "figures": made,
+        "failed": [[name, message] for name, message in failed],
+        "skipped": skipped,
+    })
     if failed:
         print("\n%d file(s) could not be written:" % len(failed))
         for nm, msg in failed:
             print("  %s: %s" % (nm, msg))
-        # 2 = some figures are missing but the rest are fine, 1 = nothing written
         return 2 if made else 1
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

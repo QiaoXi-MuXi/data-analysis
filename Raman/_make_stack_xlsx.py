@@ -72,6 +72,9 @@ def write_workbook(path, rows):
         ("", False),
         ("想回到逐个 txt 单谱出图（每个文件一张图）的模式：把 stack.xlsx 改名，例如 stack.xlsx.bak。", False),
         ("产物：out\\stack.png（合并图）+ 每行一张 out\\<文件名>.png（单谱图）。不写 peaks.csv。", False),
+        ("", False),
+        ("样式（字体/字号/颜色/图例/网格/DPI）在追加的“样式设置”表；留空继承默认，", False),
+        ("字号单位 pt；旧版无该表的 stack.xlsx 直接可用，无需手工补列。", False),
     ]
     for text, bold in lines:
         doc.append([text])
@@ -80,6 +83,11 @@ def write_workbook(path, rows):
     doc.column_dimensions["A"].width = 95
 
     wb.save(path)
+    try:
+        from _style_resolve import ensure_style_sheets
+        ensure_style_sheets(path)
+    except ImportError:
+        pass
 
 
 if __name__ == "__main__":

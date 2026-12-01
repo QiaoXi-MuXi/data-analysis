@@ -69,6 +69,22 @@ class RamanModeMappingTests(unittest.TestCase):
         return [arguments[index + 1] for index, item in enumerate(arguments[:-1])
                 if item == flag]
 
+    def test_peak_style_fields_use_the_renderer_options_for_each_mode(self):
+        for mode in ('config', 'directory', 'montage', 'batch_display', 'compare'):
+            with self.subTest(mode=mode):
+                command = self.command(mode, peak_label_font_size_pt='12.5',
+                                       series_colors='#C0392B； #2471A3')
+                flags = self.flags(command, '--style-set')
+                if mode == 'compare':
+                    self.assertEqual(flags, ['value_label_font_size_pt=12.5'])
+                else:
+                    self.assertEqual(flags, ['peak_label_font_size_pt=12.5',
+                                             'series_colors=#C0392B;#2471A3'])
+        with self.assertRaisesRegex(ValueError, '峰标注字号'):
+            self.command('config', peak_label_font_size_pt='73')
+        with self.assertRaisesRegex(ValueError, '系列配色'):
+            self.command('montage', series_colors='#xyz')
+
     def test_config_mode_uses_stack_and_ignores_peak_shift(self):
         command = self.command('config', shift='3', compare_reference='',
                                compare_tolerance='99')

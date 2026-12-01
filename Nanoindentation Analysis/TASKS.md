@@ -327,3 +327,15 @@ s=\sqrt{\frac{\sum_{i=1}^{n}(x_i-\bar{x})^2}{n-1}},\qquad
 - [x] `out/baseline` 不保留；历史数值对比只用于开发验收，不作为正式输出。
 
 只有“图已生成”不算完成；必须同时通过数值、科学表达、视觉和可复现性四组验收。
+
+
+## 统一样式字段接入（P2A，2026-11-25）
+
+- [x] 新增 `nano_style.py`：项目默认值镜像改造前常量，`build_state` / `resolve_nano_style` / `resolved_config_payload` / `write_resolved_config`；energy 版本化别名（Nano 8 锚点、SciPic 9 锚点含 `#D8C69A`）。
+- [x] `nano_config.py`：`GLOBAL_KEYS`/`GLOBAL_DOC` 追加 19 个公共样式字段（中文名+单位+示例）；`upgrade_workbook` 只追加、幂等、默认写 `_upgraded` 副本，覆盖前备份到 `_state`。
+- [x] `nano_plots.py`：字号/线宽/图例文字色/图例位置/背景/网格/样品色优先级/energy 色阶接入公共字段；柱顶数值标注仅 grouped_bar；多面板几何与算法未改；出图写 `resolved_config.json`。
+- [x] 测试：新增 `tests/test_nano_style.py` 17 项，`-m unittest discover -s "Nanoindentation Analysis\tests"` 全绿。
+- [x] 兼容：旧 `config.xlsx`（5 行与 15 行两种）不补列出图成功；`rerun_nostyle` 12 图与基线指纹一致，8 主图 0 像素差异，4 张 per_file SHA256 字节一致；`rerun_styled` 数据不变仅样式变化。
+- [x] 一致性：同一 Excel 样式字典在三项目 16 个显式字段取值与来源一致；`网格线` 默认 True 属任务书允许的 Nano 面板规则。
+- 限制：`峰值标注字号_pt`/`最小标注字号_pt` 无对应视图，仅接受不接线；旧 `绘图dpi`/`json 绘图.dpi` 为惰性遗留，位图分辨率由 `分辨率_dpi` 控制。
+- 证据：`out/qa/p2a_20261125/`（`consistency.md`、`qa_report.json`、`rerun_nostyle|styled|module_oldconfig/`）。

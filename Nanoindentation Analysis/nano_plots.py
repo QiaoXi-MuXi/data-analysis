@@ -37,6 +37,7 @@ from matplotlib.patches import Patch, Rectangle
 from matplotlib.ticker import MaxNLocator
 
 from nano_core import mean_sd
+from nano_style import build_state, write_resolved_config  # noqa: E402
 
 
 # --------------------------------------------------------------------------
@@ -47,6 +48,7 @@ DPI = 600
 DOUBLE_COLUMN_MM = 178.012  # 4205 px at 600 dpi; nominal 178 mm double column
 mm = 1.0 / 25.4
 OUTPUT_FORMATS = ("png",)  # overridden by config: 绘图 -> 格式
+_STATE = None  # ResolvedState from nano_style, populated by init_style
 SAMPLE_COLORS = ["#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9",
                  "#332288", "#88CCEE", "#117733", "#DDAA33", "#999933", "#AA4499"]
 OKABE_ITO = SAMPLE_COLORS[:6]  # kept for backward compatibility
@@ -92,21 +94,45 @@ def _configured_formats(cfg=None):
     return tuple(out) or ("png",)
 
 
+def _state():
+    return _STATE
+
+
 def init_style(cfg=None):
-    """Initialise a deterministic, print-oriented Matplotlib style."""
-    global OUTPUT_FORMATS
-    OUTPUT_FORMATS = _configured_formats(cfg)
-    font = _available_sans_font()
+    """Initialise a deterministic, print-oriented Matplotlib style.
+
+    Public style fields resolve through the shared ``nano_style`` adapter;
+    when a field was not supplied explicitly, the legacy source constant is
+    kept so a workbook without the new style rows reproduces the old look.
+    """
+    global OUTPUT_FORMATS, DPI, _STATE
+    state = (cfg or {}).get("_style_state") if isinstance(cfg, dict) else None
+    if state is None:
+        state = build_state(cfg, (cfg or {}).get("_global_rows"),
+                            workbook_name=(cfg or {}).get("_config_name"))
+    _STATE = state
+    if isinstance(cfg, dict):
+        cfg["_style_state"] = state
+
+    legacy_formats = _configured_formats(cfg)
+    if state.uses("output_formats"):
+        OUTPUT_FORMATS = tuple(state.style.output_formats) or legacy_formats
+    else:
+        OUTPUT_FORMATS = legacy_formats
+    DPI = int(round(state.value("dpi", DPI)))
+
+    font = state.style.font or _available_sans_font()
+    bg = state.value("background_color", "white")
     plt.rcParams.update({
         "font.family": font,
         "font.size": 7.5,
-        "axes.titlesize": 8.0,
-        "axes.labelsize": 8.0,
-        "xtick.labelsize": 7.0,
-        "ytick.labelsize": 7.0,
-        "legend.fontsize": 7.0,
-        "figure.titlesize": 8.0,
-        "axes.linewidth": 0.7,
+        "axes.titlesize": state.value("figure_title_font_size_pt", 8.0),
+        "axes.labelsize": state.value("axis_title_font_size_pt", 8.0),
+        "xtick.labelsize": state.value("tick_font_size_pt", 7.0),
+        "ytick.labelsize": state.value("tick_font_size_pt", 7.0),
+        "legend.fontsize": state.value("legend_font_size_pt", 7.0),
+        "figure.titlesize": state.value("figure_title_font_size_pt", 8.0),
+        "axes.linewidth": state.value("axis_line_width_pt", 0.7),
         "axes.spines.top": False,
         "axes.spines.right": False,
         "axes.unicode_minus": True,
@@ -120,13 +146,15 @@ def init_style(cfg=None):
         "ytick.minor.size": 1.6,
         "xtick.minor.width": 0.45,
         "ytick.minor.width": 0.45,
-        "lines.linewidth": 0.75,
+        "lines.linewidth": state.value("line_width_pt", 0.75),
         "lines.markersize": 3.2,
         "patch.linewidth": 0.6,
         "hatch.linewidth": 0.45,
         "savefig.dpi": DPI,
         "figure.dpi": 150,
-        "savefig.facecolor": "white",
+        "figure.facecolor": bg,
+        "axes.facecolor": bg,
+        "savefig.facecolor": bg,
         "savefig.edgecolor": "none",
         "savefig.transparent": False,
         "savefig.bbox": None,
@@ -164,14 +192,20 @@ def _reserve_left_margin(fig, left=0.018):
 
 
 def _style_axis(ax, grid_axis="y"):
+    axis_lw = _STATE.value("axis_line_width_pt", 0.7) if _STATE else 0.7
+    grid_on = True
+    grid_color = "#D9D9D9"
+    if _STATE is not None:
+        grid_on = bool(_STATE.style.grid_enabled)
+        grid_color = _STATE.value("grid_color", grid_color)
     ax.tick_params(axis="both", which="major", pad=2.0)
-    if grid_axis:
-        ax.grid(True, axis=grid_axis, color="#D9D9D9", linewidth=0.40, alpha=0.55)
+    if grid_axis and grid_on:
+        ax.grid(True, axis=grid_axis, color=grid_color, linewidth=0.40, alpha=0.55)
         ax.grid(False, axis="x" if grid_axis == "y" else "y")
     else:
         ax.grid(False)
     for spine in ("left", "bottom"):
-        ax.spines[spine].set_linewidth(0.7)
+        ax.spines[spine].set_linewidth(axis_lw)
         ax.spines[spine].set_color("#222222")
 
 
@@ -198,6 +232,19 @@ def _finite(v):
 def _legend_ncols(n_handles, max_cols=4):
     """One legend row while it fits, then wrap; never one column per handle."""
     return max(1, min(int(n_handles), int(max_cols)))
+
+
+def _legend_kwargs():
+    """Legend loc/colour resolved from the shared style; Nano's default
+    outside-upper-centre layout is preserved unless a location is set
+    explicitly.  Legend text colour never changes the series marker colour."""
+    kw = {"loc": "outside upper center", "labelcolor": "#222222"}
+    if _STATE is not None:
+        kw["labelcolor"] = _STATE.legend_text_color("#222222")
+        loc = _STATE.style.legend_location
+        if _STATE.uses("legend_location") and loc != "auto":
+            kw["loc"] = loc
+    return kw
 
 
 def _bottom_corner(ax, xs, ys):
@@ -279,32 +326,43 @@ def sample_order(analysis, cfg):
 def _sample_styles(analysis, cfg):
     """Colour/marker/linestyle per sample.
 
-    Sample colours come from config (绘图 -> 样品配色) when given, otherwise
-    from a 12-colour palette; markers and linestyles cycle on a second axis so
-    that styles stay distinguishable well beyond six samples.
+    Priority (P2A.4): explicit ``sample:color`` mapping wins over the generic
+    ``系列颜色`` cycle, which in turn falls back to the legacy 12-colour
+    palette.  The winning source is recorded on the resolved state.  Markers
+    and linestyles cycle on a second axis so that styles stay distinguishable
+    well beyond six samples.
     """
     order = sample_order(analysis, cfg)
     conf = ((cfg or {}).get("绘图") or {}) or {}
-    configured = conf.get("样品配色") or conf.get("配色") or {}
+    configured = dict(conf.get("样品配色") or conf.get("配色") or {})
+    if _STATE is not None:
+        configured.update({str(k): v for k, v in _STATE.sample_colors.items()})
     default_color = configured.get("其他") or configured.get("other")
+    series_cycle = list(_STATE.series_cycle) if _STATE and _STATE.series_cycle else []
+    color_pool = series_cycle or list(SAMPLE_COLORS)
     styles = {}
     used_colors = set()
     for i, s in enumerate(order):
         key = str(s)
         color = configured.get(key) or configured.get(s)
+        source = (_STATE.color_sources.get(key) if _STATE else None) or "default"
         if not color and default_color and default_color not in used_colors:
             # "其他" is a fallback for a single unlisted sample only; assigning
             # it to several samples would make them indistinguishable.
             color = default_color
+            source = source if source != "default" else "json"
         if not color:
-            for step in range(len(SAMPLE_COLORS)):
-                candidate = SAMPLE_COLORS[(i + step) % len(SAMPLE_COLORS)]
+            for step in range(len(color_pool)):
+                candidate = color_pool[(i + step) % len(color_pool)]
                 if candidate not in used_colors:
                     color = candidate
                     break
             else:
-                color = SAMPLE_COLORS[i % len(SAMPLE_COLORS)]
+                color = color_pool[i % len(color_pool)]
+            source = "series_colors" if series_cycle else "default"
         used_colors.add(color)
+        if _STATE is not None:
+            _STATE.color_sources.setdefault(key, source)
         cycle = i // len(SAMPLE_COLORS)
         styles[s] = {
             "color": color,
@@ -571,7 +629,7 @@ def plot_mechanical_properties(analysis, cfg, out_dir, manifest):
         Line2D([], [], color="#8C8C8C", marker="o", linestyle="none",
                ms=3.0, alpha=0.55, label="单次压痕")
     )
-    fig.legend(handles=legend_handles, loc="outside upper center", ncols=_legend_ncols(len(legend_handles)),
+    fig.legend(handles=legend_handles, **_legend_kwargs(), ncols=_legend_ncols(len(legend_handles)),
                frameon=False, handletextpad=0.5, columnspacing=1.4)
 
     _save_figure(fig, out_dir, "Fig1_mechanical_properties", manifest)
@@ -687,7 +745,7 @@ def plot_paired_effects(analysis, cfg, out_dir, manifest):
         Patch(facecolor="#EEEEEE", edgecolor="none", alpha=0.55,
               label="低硬度条件"),
     ]
-    fig.legend(handles=handles, loc="outside upper center", ncols=_legend_ncols(len(handles)),
+    fig.legend(handles=handles, **_legend_kwargs(), ncols=_legend_ncols(len(handles)),
                frameon=False, handletextpad=0.5, columnspacing=1.3)
     _save_figure(fig, out_dir, "Fig2_paired_effects", manifest)
     return stats
@@ -786,7 +844,7 @@ def plot_load_displacement(analysis, cfg, out_dir, manifest):
                ls=styles[s]["linestyle"], label=str(s))
         for s in sample_order(analysis, cfg)
     ]
-    fig.legend(handles=handles, loc="outside upper center", ncols=_legend_ncols(len(handles)),
+    fig.legend(handles=handles, **_legend_kwargs(), ncols=_legend_ncols(len(handles)),
                frameon=False, handletextpad=0.7, columnspacing=2.0)
     _save_figure(fig, out_dir, "Fig3_load_displacement_small_multiples", manifest)
     return stats
@@ -802,6 +860,10 @@ def plot_load_displacement(analysis, cfg, out_dir, manifest):
 # axis, so 2, 6, 12 or 20 groups all get their own step without redefining the
 # ramp.  The ramp itself (and the margin at both ends) is configurable.
 def _energy_ramp(cfg=None):
+    # Resolved state carries versioned ramp aliases and explicit anchor lists;
+    # fall back to the legacy cfg parse when the state has not been built yet.
+    if _STATE is not None:
+        return list(_STATE.ramp)
     raw = (((cfg or {}).get("绘图") or {}) or {}).get("能量色阶")
     if isinstance(raw, str):
         raw = re.split(r"[;,，、\s]+", raw)
@@ -818,7 +880,10 @@ def _energy_cmap(cfg=None):
 
 
 def _palette_edge(cfg=None):
-    raw = (((cfg or {}).get("绘图") or {}) or {}).get("端点边距", DEFAULT_PALETTE_EDGE)
+    if _STATE is not None and _STATE.edge_margin is not None:
+        raw = _STATE.edge_margin
+    else:
+        raw = (((cfg or {}).get("绘图") or {}) or {}).get("端点边距", DEFAULT_PALETTE_EDGE)
     try:
         edge = float(raw)
     except (TypeError, ValueError):
@@ -905,7 +970,7 @@ def plot_merged_curves(analysis, cfg, out_dir, manifest):
                label=str(s))
         for s in sample_order(analysis, cfg)
     ]
-    fig.legend(handles=handles, loc="outside upper center", ncols=_legend_ncols(len(handles)),
+    fig.legend(handles=handles, **_legend_kwargs(), ncols=_legend_ncols(len(handles)),
                frameon=False, handletextpad=0.7, columnspacing=2.0)
 
     for i, cond in enumerate(conditions):
@@ -949,7 +1014,9 @@ def plot_grouped_bar(analysis, cfg, out_dir, manifest):
     # Scale the value labels with the *physical* bar width.  At eight
     # conditions a five-character mean fills about 80% of one bar; with more
     # conditions both the bars and the labels shrink together.
-    value_fs = 7.8 if len(conditions) <= 8 else max(4.4, 7.8 * 8.0 / len(conditions))
+    base_value_fs = _STATE.value("value_label_font_size_pt", 7.8) if _STATE else 7.8
+    value_fs = (base_value_fs if len(conditions) <= 8
+                else max(4.4, base_value_fs * 8.0 / len(conditions)))
     tick_fs = 6.2 if len(conditions) <= 8 else (5.0 if len(conditions) <= 12 else 4.0)
     stats = {"bars": 0, "points": 0}
 
@@ -1149,7 +1216,7 @@ def plot_eh_response_map(analysis, cfg, out_dir, manifest):
     handles.append(Line2D([], [], marker="X", linestyle="none", color="none",
                           markerfacecolor="white", markeredgecolor="#111111",
                           ms=5.0, label="文件均值"))
-    fig.legend(handles=handles, loc="outside upper center", ncols=_legend_ncols(len(handles)),
+    fig.legend(handles=handles, **_legend_kwargs(), ncols=_legend_ncols(len(handles)),
                frameon=False, handletextpad=0.5, columnspacing=1.2)
 
     _save_figure(fig, out_dir, "Fig4_EH_response_map", manifest)
@@ -1208,7 +1275,7 @@ def plot_reproducibility(analysis, cfg, out_dir, manifest):
                mec="#111111", mew=0.3, label=str(s))
         for s in sample_order(analysis, cfg)
     ]
-    fig.legend(handles=handles, loc="outside upper center", ncols=_legend_ncols(len(handles)),
+    fig.legend(handles=handles, **_legend_kwargs(), ncols=_legend_ncols(len(handles)),
                frameon=False, handletextpad=0.6, columnspacing=1.6)
     _save_figure(fig, out_dir, "Fig5_reproducibility", manifest)
     return stats
@@ -1277,7 +1344,7 @@ def plot_quality_control(analysis, cfg, out_dir, manifest):
     handles.append(Line2D([], [], marker="o", linestyle="none",
                           markerfacecolor="white", markeredgecolor="#D55E00",
                           ms=4.0, label="质控超限"))
-    fig.legend(handles=handles, loc="outside upper center", ncols=_legend_ncols(len(handles)),
+    fig.legend(handles=handles, **_legend_kwargs(), ncols=_legend_ncols(len(handles)),
                frameon=False, handletextpad=0.5, columnspacing=1.2)
     _save_figure(fig, out_dir, "FigS1_quality_control", manifest)
     return stats
@@ -1804,6 +1871,9 @@ def generate_publication_figures(analysis, cfg, out_dir):
                 "formats": list(OUTPUT_FORMATS)}
     analysis["_figure_manifest"] = manifest
     analysis["_fig_dir"] = str(out_dir)
+    if _STATE is not None:
+        write_resolved_config(out_dir / "resolved_config.json", _STATE,
+                              project="nano")
 
     conditions = condition_table(analysis)
     units = build_file_units(analysis, conditions)

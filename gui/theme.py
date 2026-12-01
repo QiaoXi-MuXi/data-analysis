@@ -94,6 +94,10 @@ QLabel#status {{
     padding: 4px 11px; border-radius: 11px;
     font-size: {FONT_NOTE}px; font-weight: 600;
 }}
+QLabel#stepNumber {{
+    color: {INK3}; font-size: {FONT_NOTE}px; font-weight: 600;
+    background: {SUNKEN}; border-radius: 8px; padding: 2px 7px;
+}}
 
 /* ---------- 卡片 ---------- */
 QFrame#dataCard {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 18px; }}
@@ -104,6 +108,26 @@ QLabel#previewImage {{
     background: #F7F7F9; border: 1px solid {BORDER_SOFT};
     border-radius: 8px; color: {INK3}; font-size: {FONT_NOTE}px;
 }}
+QLabel#layoutSketch {{
+    background: #F7F7F9; border: 1px solid {BORDER_SOFT};
+    border-radius: 8px; color: {INK2}; font-size: 12px;
+    padding: 4px 10px; min-width: 118px;
+}}
+QLabel#compPreview {{
+    background: #F7F7F9; border: 1px solid {BORDER_SOFT};
+    border-radius: 10px; color: {INK3}; font-size: {FONT_NOTE}px;
+}}
+QPushButton#toggleTrack {{
+    background: {SUNKEN}; border: 1px solid {BORDER}; border-radius: 13px;
+}}
+QPushButton#toggleTrack:checked {{
+    background: {ACCENT}; border: 1px solid {ACCENT};
+}}
+QLabel#toggleKnob {{
+    background: #FFFFFF; border-radius: 10px;
+    border: 1px solid {BORDER};
+}}
+QLabel#toggleLabel {{ color: {INK2}; font-size: {FONT_BODY}px; }}
 
 /* 检查器：一条细线，不是卡片 */
 QFrame#divider {{ background: {BORDER_SOFT}; border: 0; min-height: 1px; max-height: 1px; }}
@@ -193,6 +217,16 @@ QPushButton[dirty="true"] {{
 }}
 QPushButton[dirty="true"]:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT_HOVER}; }}
 QPushButton[dirty="true"]:focus {{ border: 2px solid #0059B3; padding: 5px 13px; }}
+/* 页内胶囊分段：与标签页同一套语言，同一时刻只有一个实心块 */
+QPushButton#segment {{
+    background: #F0F0F3; color: {INK3}; border: 0;
+    border-radius: 15px; padding: 6px 14px; font-size: 12.5px;
+}}
+QPushButton#segment:hover:!checked {{ background: #E7E7EB; color: {INK2}; }}
+QPushButton#segment:checked {{
+    background: {ACCENT}; color: #ffffff; font-weight: 600;
+}}
+QPushButton#segment:focus {{ border: 2px solid {ACCENT}; padding: 4px 12px; }}
 
 /* ---------- 标签页：胶囊分段 ---------- */
 QTabWidget::pane {{ border: 0; background: transparent; }}

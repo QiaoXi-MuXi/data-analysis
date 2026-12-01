@@ -19,6 +19,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from plot_raman import prepare_out, save_figure, DPI, PX_W, FONT, FS, CJK_FONT
+from _style_resolve import state_for_renderer
 from compare_report import _write_csv, render_shift_plot
 from raman_compare import (SpectrumError, SampleResult, detect_spectrum,
                            compare_sample, comparison_records)
@@ -79,8 +80,10 @@ def _render_metric_bar(labels, values, title, ylabel, out_path):
     if bars:
         ax.bar(indices, bars, color="#315B50", width=0.70)
     ax.set_xticks(range(len(labels)))
-    ax.set_xticklabels(labels, rotation=45, ha="right",
-                       fontsize=max(6, FS * 0.62))
+    _tick_state = state_for_renderer()
+    _tick_fs = (_tick_state.value("tick_font_size_pt", FS * 0.62)
+                if _tick_state else FS * 0.62)
+    ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=_tick_fs)
     cjk = CJK_FONT or FONT
     ax.set_xlabel("point", fontsize=FS, fontfamily=FONT)
     ax.set_ylabel(ylabel, fontsize=FS, fontproperties=cjk)

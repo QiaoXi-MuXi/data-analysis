@@ -1,5 +1,7 @@
 # Raman 基准对比分析模式实施任务（2026-11-24）
 
+> 2026-11-28 入口更新（P0.2/P1.5，不改峰检测与绘图算法）：单谱模式不再逐项询问区间与峰高。无参数运行改用 `--auto-window`：区间取所有输入波数范围的交集，交集退化时才退回并集（`run_summary.json` 记 `window_source=intersection|union|cli`），峰高沿用逐谱自适应 `max(5.5σ, 1.1%×最强峰H)`；结果写入 `out/single/run_summary.json`（模式、区间与来源、阈值与来源、输入/产物/跳过/失败清单）。堆叠、拼图、基准对比、批次展示各打印一行模式横幅；`stack.xlsx` 旧快捷方式保留，`compare.xlsx`/`montage.xlsx` 仍不会被自动触发。CLI 显式 `--xmin/--xmax/--height` 优先，单端区间照旧报错（退出码 2）。新增 `tests/test_auto_window.py`（6 例）；隔离夹具 `E:\_verify_bat\raman case\proj` 验证无 stdin 运行、显式区间与堆叠兼容，日志 `_r1.._r3.log`。
+>
 > 当前状态：**P0 已实施并完成隔离验收**。单谱、堆叠模式保持原输出；基准对比已接入 CLI 与桌面 GUI。`compare.xlsx` 目前仍是空模板，尚未用用户真实基准谱/样品谱运行。
 >
 > 实施目标：在保留现有“单谱”和“堆叠对比”模式的基础上，新增独立的“基准对比分析”模式，用一个基准拉曼谱对多个样品谱做可复核的峰级与全谱比较，并接入命令行和现有桌面 GUI。
@@ -798,7 +800,7 @@ CSV 使用 utf-8-sig；失败与无值保持空白；所有文件命名使用自
 ### I3. 版式与科学口径
 
 - 画布仍 2048 px 宽；上方照片按原始长宽比缩放，**左右边缘与下方谱图区等宽**（照片不再比谱图窄、两侧不留白），高度随照片比例，只有极端竖长照片才缩窄；外框与谱图同一套细黑线，避免照片被拉伸
-- 下方一条坐标轴，各位置按基线纵向错开；位置 1/2/3 默认红/绿/蓝，对应显微照片上常见的三色十字标记，颜色可在表里改
+- 下方一条坐标轴，各位置按基线纵向错开；位置 1/2/3 默认红/蓝/绿，对应显微照片上常见的三色十字标记，颜色可在表里改
 - 图例横排在坐标轴框外上方：这批数据右端有荧光背景和小峰，图例搁框里必与峰位标签相叠
 - 峰位、`H = I_max - I_baseline`、高斯 + 线性基线拟合、激光线排除全部复用单谱实现，不引入第二套口径；每条谱最多标最高的 6 个峰，标签过密时错层 4 档（`label_peaks(..., levels=4)`，默认 3 档，旧图不变）
 - 上方留白按 `max(0.12×span, 5.6×一行字高)` 计算，保证贴顶那条谱往上的错层标签不被边框切掉
@@ -932,3 +934,31 @@ Raman 现在有四种配置表，语义各不相同：`stack.xlsx`（一行一�
 - 测试：`test_peak_filters.LaserEdgeTests` 改为锁 50 的默认值与"76 cm-1 低频带要标注"；Raman 59/59、GUI 78/78、`check.bat --no-pause` 0 错误。
 - 重跑：stack 122 图 + stack.png、montage 20（`montage_peaks.csv` 里 40-100 cm-1 区间 20 条标签，全部来自 P12 之后的组）、montage_1210 20、montage_0 1、batch_display 120 扫描（缺 1100\20-1.txt 仍返回 2）。
 - PPT：`周志豪-研二上学期汇报-2026-11-25.pptx` 已用这次的新图重写（43,132,817 字节），原件仍留在 `…pptx.bak_20261125`。
+
+
+### K7. 统一出图样式与峰字号修复（P1/P3，2026-11-25）
+
+- 目标：按根任务书 P3 把 `render` / `render_stack` / `raman_montage` / `batch_display_plots` / `compare_report` 统一到 `plot_style` 解析层，默认峰标注 10 pt、最小标注 8 pt 硬下限，消除 5/6/7.2/7.5 pt 隐式下限；图例不遮谱线。
+- 改动：`_style_resolve.py`（默认值、`STYLE_CALL_MATRIX`、`has_explicit`、`persist_current_config`、标签审计）；`plot_raman.py`（修复 `-I` 隔离模式 `_style_resolve` 导入兜底为 None 的根因；有样式走 `get_window_extent(renderer)` 真实边界、无样式守像素；堆叠图例移到轴外右侧并按实测最长条目预留带宽）；`raman_montage.py`、`batch_display_plots.py` 接入共享状态；`compare_report.py` 7.2/7.5→8/7 pt；`batch_display_runner.py` 去掉指标条 6 pt 下限；模板生成器幂等追加样式表；`_check_columns.py` 忽略空表头。
+- 验证：Raman 82/82（基线 76 + 模板可读性 6 项）、GUI 97/97、`check.bat --no-pause` 0 错误、`_check_columns.py` `MATCH: True`。代表图实际峰字号：单谱 13.0、6 条 11.96、20 条 8.0、montage 11.96、batch 11.96、compare 数值 8.0/图例 7.0 pt。6 条堆叠画布由 2048×1024 加宽至 2949×1024 以容纳轴外图例；其余画布不变。
+- CSV 回归：`--height 8 --xmin 200 --xmax 1200` 口径下 `peaks.csv` 与基线 22 个文件、65 行逐行一致（`out/qa/verify_20261125/single_h8/`）。
+- 已知限制：无任何样式来源时沿用旧固定字宽估算以守像素兼容，纯噪声夹具 `edge/empty` 相邻标签可能偏紧；显式样式（含用户 Excel）走真实边界错层/丢弃。模板 `--force` 重建会重置样式表，原地追加升级才保留用户值。
+- 证据：`out/qa/p3_20261125/`（五类图、`compare_style/`、`resolved_config.json`、`style_summary.json`）；Before 图 `_style_baseline_20261125/outputs/`。
+
+#### K7 补充：模板样式表中文显示名与说明（2026-11-25 晚）
+
+- 缘由：实测 `write_batch_workbook` / `ensure_style_sheets` 生成的「样式设置」表 A 列是英文规范名、D 列说明全空，违反任务书 §4.2「Excel 显示名保持中文且带单位」与 P5.3「颜色/字号/图例字段均有合法值示例；区分 pt 与 px、图例文字色与系列色」。
+- 改动：`_style_resolve.py` 新增 `FIELD_DISPLAY_NAMES` / `DISPLAY_TO_FIELD` 双向映射（规范名↔中文显示名，20 个字段逐字按 §4.2 表）、`display_name()` / `resolve_field()` / `_description()`；`ensure_style_sheets` 预填 A 列中文显示名、C 列单位、D 列说明（默认值、单位、合法值示例；明确字号/线宽是 pt 不是 px、`图例文字颜色` 只改文字不改标记色、`系列颜色` 分号分隔 `#RRGGBB` 按系列循环、`图例位置` 枚举、`网格线` 是/否、`输出格式` png/pdf/svg 多值）。幂等规则：中文显示名与英文规范名任一形式都视为已存在；旧英文行原地保留、不覆盖 B 列值，仅在 D 说明为空时补说明，用户自填说明不动；第二次升级返回 `changed=False`、不增行。解析层继续同时接受中文名与英文规范名（共享 `normalize_header` / `normalize_settings` 别名表），旧模板、旧 CLI 脚本不破。
+- 测试：新增 `tests/test_style_template_readable.py` 6 项（中文 A 列/单位/说明齐全、二次升级不增行、英文旧行原地升级不重复、compare 生成器模板中文预填、中文名与英文规范名解析结果逐字段一致、双向映射自洽）；`test_style_integration.py` 辅助函数按规范名匹配中文 A 列。
+- 验证：Raman 82/82（基线 76 + 新增 6）、GUI 97/97、`check.bat --no-pause` 0 错误退出码 0、`_check_columns.py` `MATCH: True` 退出码 0；冒烟多谱视图 `--height 8 --xmin 200 --xmax 1200` 下 `peaks.csv` 66 行（表头 + 65 峰）与既有 QA 基准 identical=True。README「样式配置」模板示例段已更新为中文名 + 说明表。
+
+### K8. montage 组图系列色序修正为红-蓝-绿（2026-11-26）
+
+- 缘由：montage 组图（上显微照片、下三条谱）默认色板为红-绿-蓝，而照片上仪器打点十字的实际颜色顺序是红-蓝-绿，导致第 2、3 条谱与十字错位匹配。
+- 改动：`raman_montage.py` 的 `MONTAGE_COLORS` 前三位由 `#e01b24 / #0f9d58 / #1a5fd0`（红-绿-蓝）改为 `#e01b24 / #1a5fd0 / #0f9d58`（红-蓝-绿），注释同步；`_make_montage_xlsx.py`、README、本文件说明文字由"红、绿、蓝"改为"红、蓝、绿"。`montage.xlsx` / `montage_1210.xlsx` / `montage_0.xlsx` 颜色列显式写死的绿蓝两色对调（红色及黄、紫等后续色不动），旧表备份为 `*.bak_colorfix`。`stack.xlsx` / `compare.xlsx` 色板原本就是红-蓝-绿，未改。
+- 着色口径修正：默认颜色原先按组内行序循环，缺首条的组（1100 P20 只有 -2/-3）会整体偏移；新增 `raman_montage.color_index()`，改为按文件名末位打点序号（1→红、2→蓝、3→绿…）取色，解析不出序号才回退行序。`discover_groups`、`load_montage`、`_fill_stack.fill_montage` 三处默认赋色同步切到该口径；`montage.xlsx` 第 20 组两行按绝对序号补正为蓝、绿。`batch_display_plots` 新增 `_scan_color()`，points / 总览 / repeats 按 `item.scan.scan` 扫描号着色，缺 S1 的 P20 同样不偏移；基准 R1/R2/R3 与 paired 跨组对比仍按固定序列着色，未动。
+- 影响面：`batch_display_plots._curve_color` 复用 `MONTAGE_COLORS`，points / repeats 图的 S1/S2/S3 同步变为红-蓝-绿；paired 跨组图与 metrics 图走 compare 色板，不受影响。
+- 验证：Raman 82/82 全量单测通过（`test_fill_config` 缺条组断言更新为 20-2 蓝、20-3 绿），`_check_columns.py` `MATCH: True`；逐图核对 `out/montage/1.png`、`out/montage/20.png`（缺 -1）、`out/montage_1210/1.png`、`out/montage_0/0.png`、`out/batch_display/points/1100/P01.png` 与 `P20.png`、`repeats/1100/P20_repeat.png`，图例与谱线、峰标签颜色一致，与照片十字一一对应。
+- 重跑：`out/montage`（20）、`out/montage_1210`（20）、`out/montage_0`（1）、`out/batch_display`（120 扫描，缺 `1100\20-1.txt` 仍返回 2，属既有数据缺口）。
+- 待办：汇报 PPT 中嵌入的 41 张 montage 占位图仍是旧色序版本，如继续使用需按 K7 映射重新替换图片。
+

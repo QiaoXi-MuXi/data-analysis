@@ -15,7 +15,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 GUI = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(GUI))
 from PySide6.QtWidgets import QApplication  # noqa: E402
-from app import Window  # noqa: E402
+from app import Window, ToggleSwitch  # noqa: E402
 
 
 class WorkspaceLayoutTests(unittest.TestCase):
@@ -36,26 +36,23 @@ class WorkspaceLayoutTests(unittest.TestCase):
         self.window.deleteLater()
 
     def test_every_module_keeps_the_same_four_part_workspace(self):
-        from PySide6.QtWidgets import QGroupBox
         for key, page in self.window.pages.items():
             with self.subTest(module=key):
-                if key == 'sci-pic':
-                    titles = [box.title() for box in page.findChildren(QGroupBox)]
-                    for expected in ('01  输入与配置', '02  关键设置', '03  可选样式', '04  运行与结果'):
-                        self.assertTrue(any(title.startswith(expected) for title in titles),
-                                        f'{expected}: {titles}')
-                    self.assertEqual(page.run_button.text(), '开始绘图')
-                    continue
                 titles = [page.tabs.tabText(index) for index in range(page.tabs.count())]
                 self.assertIn('运行设置', titles)
                 self.assertIn('02  运行记录', titles)
                 self.assertIn('03  分析结果', titles)
                 first = titles[0]
-                expected = {'Ra', 'Raman'}
-                self.assertIn(first, ('01  数据与配置') if key in expected else ('01  输入文件'))
-                self.assertEqual(page.run_button.text(), '开始分析')
+                expected = {'Ra', 'Raman', 'Nano'}
+                if key == 'sci-pic':
+                    self.assertIn(first, ('01  数据与配置',))
+                    self.assertEqual(page.run_button.text(), '开始绘图')
+                else:
+                    self.assertIn(first, ('01  数据与配置') if key in expected else ('01  输入文件'))
+                    self.assertEqual(page.run_button.text(), '开始分析')
                 self.assertTrue(page.task_caption.text().startswith('本次任务：'))
                 self.assertFalse(page.progress.isVisible())
+                self.assertTrue(page.log_panel.isHidden())
 
     def test_captions_name_the_mode_and_the_risk_that_matters(self):
         raman = self.window.pages['Raman']
@@ -71,6 +68,27 @@ class WorkspaceLayoutTests(unittest.TestCase):
         self.assertIn('标定', clsm.task_caption.text())
         er = self.window.pages['ER']
         self.assertIn('人工复核', er.task_caption.text())
+
+    def test_two_option_fields_use_toggle_switch(self):
+        # 仅两个选项的字段不再用下拉框，统一为可点按切换的开关。
+        ra = self.window.pages['Ra']
+        mode = ra.fields['mode']
+        self.assertIsInstance(mode, ToggleSwitch)
+        self.assertEqual(mode.count(), 2)
+        self.assertEqual(mode.currentData(), 'config')
+        self.assertEqual(ra.values()['mode'], 'config')
+        mode.setCurrentIndex(mode.findData('directory'))
+        self.assertEqual(mode.currentData(), 'directory')
+        self.assertEqual(ra.values()['mode'], 'directory')
+
+        clsm = self.window.pages['CLSM']
+        lsm = clsm.fields['lsm_mode']
+        self.assertIsInstance(lsm, ToggleSwitch)
+        self.assertEqual(lsm.count(), 2)
+        self.assertEqual(lsm.currentData(), 'require-calibration')
+        self.assertEqual(clsm.values()['lsm_mode'], 'require-calibration')
+        lsm.setCurrentIndex(lsm.findData('metadata-pending'))
+        self.assertEqual(lsm.currentData(), 'metadata-pending')
 
     def test_elapsed_clock_reports_real_seconds(self):
         page = self.window.pages['Ra']

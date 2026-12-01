@@ -28,6 +28,12 @@ class Project:
     script: str
     extensions: tuple[str, ...]
     note: str
+    folder: str = ''
+
+    @property
+    def directory(self):
+        """磁盘上的模块目录名，默认与导航 key 一致。"""
+        return self.folder or self.key
 
 
 PROJECTS = (
@@ -41,6 +47,11 @@ PROJECTS = (
     Project('ER', '发票验收单', 'REIMBURSEMENT  /  LOCAL OCR', 'fill_reimbursement.py',
             ('.pdf', '.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.webp'),
             '票据在本机识别，不上传。生成后请核对 OCR 品名及金额；模板与原始票据只读。'),
+    Project('Nano', '纳米压痕分析', 'NANOINDENTATION  /  E–H ANALYSIS', 'nano_analysis.py',
+            ('.xls',),
+            '按界面启用行与全局阈值（参考载荷、漂移与离群阈值）计算 E/H；原始 xls 只读。'
+            '分析程序每轮会先清理结果目录内的既有产物，GUI 不做额外清理。',
+            'Nanoindentation Analysis'),
 )
 
 
@@ -162,6 +173,109 @@ class SciPicRequest:
     write_resolved: str = ''
 
 
+@dataclass(frozen=True)
+class CompositeRequest:
+    """Serializable SCI multi-panel image composite request shared by GUI and CLI.
+
+    The GUI service layer calls the same ``composite`` engine; it must not copy
+    layout math or read original images directly. Paths resolve against the
+    workspace root; the object carries no Qt widgets or runtime state.
+    """
+    data_dir: str
+    output_dir: str
+    project: str = ''
+    workbook: str = ''
+    layout: str = 'recommended'
+    rows: int | None = None
+    columns: int | None = None
+    width_cm: float | None = None
+    gap_mm: float = 2.0
+    margin_mm: float = 3.0
+    fit: str = 'fit'
+    dpi: int = 600
+    label_position: str = 'bottom'
+    label_size_pt: float | None = None
+    label_style: str = '(a)'
+    sort: str = 'name'
+    target: str = 'readable'
+    title: str = ''
+    recursive: bool = False
+    formats: tuple[str, ...] = ('png', 'pdf', 'svg')
+    layout_spec: dict | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            'data_dir': self.data_dir, 'output_dir': self.output_dir,
+            'project': self.project, 'workbook': self.workbook,
+            'layout': self.layout, 'rows': self.rows,
+            'columns': self.columns, 'width_cm': self.width_cm,
+            'gap_mm': self.gap_mm, 'margin_mm': self.margin_mm, 'fit': self.fit,
+            'dpi': self.dpi, 'label_position': self.label_position,
+            'label_size_pt': self.label_size_pt, 'label_style': self.label_style,
+            'sort': self.sort, 'target': self.target, 'title': self.title,
+            'recursive': self.recursive, 'formats': list(self.formats),
+            'layout_spec': self.layout_spec,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'CompositeRequest':
+        spec = data.get('layout_spec')
+        return cls(
+            data_dir=str(data.get('data_dir', '')),
+            output_dir=str(data.get('output_dir', '')),
+            project=str(data.get('project', '')),
+            workbook=str(data.get('workbook', '')),
+            layout=str(data.get('layout', 'recommended')),
+            rows=data.get('rows'), columns=data.get('columns'),
+            width_cm=data.get('width_cm'),
+            gap_mm=float(data.get('gap_mm', 2.0)),
+            margin_mm=float(data.get('margin_mm', 3.0)),
+            fit=str(data.get('fit', 'fit')), dpi=int(data.get('dpi', 600)),
+            label_position=str(data.get('label_position', 'bottom')),
+            label_size_pt=(None if data.get('label_size_pt') is None
+                           else float(data.get('label_size_pt', 8.0))),
+            label_style=str(data.get('label_style', '(a)')),
+            sort=str(data.get('sort', 'name')), target=str(data.get('target', 'readable')),
+            title=str(data.get('title', '')), recursive=bool(data.get('recursive', False)),
+            formats=tuple(str(item) for item in data.get('formats', ('png', 'pdf', 'svg'))),
+            layout_spec=dict(spec) if isinstance(spec, dict) else None)
+
+
+@dataclass(frozen=True)
+class CompositeResult:
+    """Serializable outcome of a composite run collected by the service layer."""
+    status: str
+    run_dir: str
+    outputs: tuple[str, ...]
+    project_file: str = ''
+    manifest: str = ''
+    layout: str = ''
+    panel_count: int = 0
+    candidate_count: int = 0
+    message: str = ''
+    errors: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict:
+        return {
+            'status': self.status, 'run_dir': self.run_dir,
+            'outputs': list(self.outputs), 'project_file': self.project_file,
+            'manifest': self.manifest, 'layout': self.layout,
+            'panel_count': self.panel_count, 'candidate_count': self.candidate_count,
+            'message': self.message, 'errors': list(self.errors),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'CompositeResult':
+        return cls(status=str(data.get('status', '')), run_dir=str(data.get('run_dir', '')),
+                   outputs=tuple(str(item) for item in data.get('outputs', [])),
+                   project_file=str(data.get('project_file', '')),
+                   manifest=str(data.get('manifest', '')), layout=str(data.get('layout', '')),
+                   panel_count=int(data.get('panel_count', 0) or 0),
+                   candidate_count=int(data.get('candidate_count', 0) or 0),
+                   message=str(data.get('message', '')),
+                   errors=tuple(str(item) for item in data.get('errors', [])))
+
+
 def sci_pic_command(root: Path, request: SciPicRequest, *, results=(),
                     resolved=None) -> Command:
     """Convert one serializable request into the existing GUI Command adapter."""
@@ -190,18 +304,19 @@ class Command:
 
 
 def default_options(root: Path, project: Project) -> dict:
-    folder = root / project.key
+    folder = root / project.directory
     return {
         'input': str(folder / 'data'),
         'output': str(folder / 'out' / 'figures' if project.key == 'CLSM'
-                      else folder / 'out' if project.key == 'Raman' else folder),
-        'config': str(folder / ('ra_config.xlsx' if project.key == 'Ra' else 'stack.xlsx')),
-        'template': '', 'mode': 'config' if project.key in ('Ra', 'Raman') else 'default',
-        'types': 'all', 'no_plot': False, 'batch': '',
+                      else folder / 'out' if project.key in ('Raman', 'Nano') else folder),
+        'config': str(folder / ('ra_config.xlsx' if project.key == 'Ra'
+                                 else 'config.xlsx' if project.key == 'Nano' else 'stack.xlsx')),
+        'template': '', 'mode': 'config' if project.key in ('Ra', 'Raman', 'Nano') else 'default',
+        'types': 'all', 'no_plot': False, 'no_curves': False, 'batch': '',
         'xmin': '', 'xmax': '', 'height': '5', 'shift': '0',
         'compare_reference': '', 'reference_height': '',
         'compare_tolerance': '10', 'compare_normalize': True, 'zero_guard': '50',
-        'mode_config': '',
+        'mode_config': '', 'peak_label_font_size_pt': '', 'series_colors': '',
         'input_format': 'auto', 'lsm_mode': 'require-calibration', 'scale': '', 'offset': '0',
         'dy': '', 'strip': '12.6', 'count': '9', 'seed': '20261029', 'attempts': '4',
         'xlsx': str(folder / 'out' / 'results' / 'groove_paper_results.xlsx'),
@@ -227,7 +342,7 @@ def number(value, name, *, integer=False, positive=False, nonzero=False):
 
 def build_command(root: Path, project: Project, options: dict) -> Command:
     root = root.resolve()
-    folder = root / project.key
+    folder = root / project.directory
     args = []
     output = as_path(options['output'], root)
     source = as_path(options['input'], root)
@@ -298,11 +413,35 @@ def build_command(root: Path, project: Project, options: dict) -> Command:
         if mode in ('config', 'directory', 'montage'):
             # 激光线排除只在单谱/堆叠/拼图三种绘图路径生效；基准对比与批次展示走各自的峰检测流程。
             add_numeric('--zero-guard', 'zero_guard', '激光线排除半宽')
+        peak_size = str(options.get('peak_label_font_size_pt') or '').strip()
+        if peak_size:
+            size = number(peak_size, '峰标注字号')
+            if not 0.1 <= size <= 72:
+                raise ValueError('峰标注字号须在 0.1–72 pt 之间。')
+            key = 'value_label_font_size_pt' if mode == 'compare' else 'peak_label_font_size_pt'
+            args += ['--style-set', f'{key}={size:g}']
+        palette = str(options.get('series_colors') or '').strip()
+        if palette and mode != 'compare':
+            colors = [color.strip() for color in re.split('[;；]', palette)]
+            if any(not re.fullmatch(r'#[0-9a-fA-F]{6}', color) for color in colors):
+                raise ValueError('系列配色请填写 #RRGGBB，多个颜色用分号隔开。')
+            args += ['--style-set', f"series_colors={';'.join(colors)}"]
         results = (output,)
         impact = {'compare': f'对比表、图像和运行清单写入 {output}；匹配只表示峰位差在容差内，不是物相鉴定。',
                   'montage': f'每个样品的拼图与峰位表写入 {output}；同名文件会被替换。',
                   'batch_display': f'分层页面（含 index.html）与测量表写入 {output}；同名文件会被替换，其他旧文件保留。',
                   }.get(mode, f'图像及峰位表写入 {output}；同名文件会被替换，其他旧文件保留。')
+    elif project.key == 'Nano':
+        require_source()
+        args += ['--src', str(source), '--out', str(output), '--config', str(config_file())]
+        if options.get('no_curves'):
+            args.append('--no-curves')
+        if options.get('no_plot'):
+            args.append('--no-plots')
+        results = (output / 'nano_results.xlsx', output / 'report.md', output / 'figures', output)
+        impact = (f'写入 {output}：nano_results.xlsx、report.md、summary.json、indent_detail.csv 与 figures；'
+                  '分析程序每轮先清理该目录内的既有产物（保留子目录），GUI 不额外清理。'
+                  '参考载荷、漂移上限与离群阈值需与实验条件一致。')
     elif project.key == 'CLSM':
         require_source()
         xlsx = as_path(options['xlsx'], root)

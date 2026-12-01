@@ -50,6 +50,11 @@ SCHEMAS = {
         Column('xmax', '区间上限 / cm⁻¹', 'number'),
     ),
     'CLSM': (), 'ER': (),
+    'Nano': (
+        Column('file', 'Excel 文件'), Column('enabled', '参与分析', 'enabled'),
+        Column('label', '图例名称'), Column('sample', '样品编号'),
+        Column('point', '测点'), Column('group', '分组'), Column('note', '备注'),
+    ),
 }
 RA_HEADERS = ['文件', '启用(0/1)', '区域', '输出名', 'DAT去噪(0/1)', '高通方式', '截止波长(µm)', '四联图(0/1)', '独立图(0/1)', '数值标注(0/1)', '标注字号(px)', '标注颜色', '标注位置', '描边宽度(px)', '描边颜色']
 RA_KEYS = ['file', 'enabled', 'region', 'stem', 'noise', 'high', 'cutoff', 'combined', 'single', 'label_enabled', 'label_size', 'label_color', 'label_position', 'label_stroke', 'label_stroke_color']
@@ -81,6 +86,13 @@ ALIASES = {
               'peaks': ['标注峰位', '峰位', 'peaks'], 'height': ['峰高阈值', '峰高', '阈值', 'height'],
               'offset': ['纵向偏移', '偏移', 'offset'], 'xmin': ['区间下限', '起点', 'xmin', '区间下限/cm⁻¹'],
               'xmax': ['区间上限', '终点', 'xmax', '区间上限/cm⁻¹']},
+    'Nano': {'file': ['文件', '文件名', 'file', 'excel文件'],
+             'enabled': ['启用', 'enabled', 'include', '参与', '参与(0/1)', '参与分析'],
+             'label': ['图例名称', '图例', '名称', 'label'],
+             'sample': ['样品编号', '样品', 'sample'],
+             'point': ['测点', '点位', 'point'],
+             'group': ['分组', 'group'],
+             'note': ['备注', '说明', 'note']},
 }
 PATH_OPTIONS = {'input', 'output', 'config', 'template', 'xlsx', 'compare_reference',
                 'mode_config'}
@@ -247,11 +259,13 @@ def _compare_options_from_workbook(wb, path):
 def validate_options(module, options):
     if 'no_plot' in options and not isinstance(options['no_plot'], bool):
         raise ValueError('“只计算不出图”需要布尔开关')
+    if 'no_curves' in options and not isinstance(options['no_curves'], bool):
+        raise ValueError('“不导出曲线”需要布尔开关')
     for key in PATH_OPTIONS:
         if key in options and not isinstance(options[key], str):
             raise ValueError(f'{key} 路径需要文字')
     modes = ('config', 'directory', 'compare', 'montage', 'batch_display') if module == 'Raman' else (
-        'config', 'directory') if module == 'Ra' else ('default',)
+        'config', 'directory') if module in ('Ra', 'Nano') else ('default',)
     choices = {'mode': modes,
                'types': ('all', 'bmp', 'dat'), 'input_format': ('auto', 'txt', 'lsm'),
                'lsm_mode': ('require-calibration', 'metadata-pending')}
@@ -265,7 +279,8 @@ def validate_options(module, options):
                          'compare_tolerance': ('匹配容差', 'number'),
                          'zero_guard': ('激光线排除半宽', 'number')},
                'CLSM': {'count': ('分区数', 'integer'), 'strip': ('条带宽度', 'positive'), 'seed': ('随机种子', 'seed'),
-                        'attempts': ('候选次数', 'integer'), 'dy': ('Y步距', 'positive'), 'scale': ('高度比例', 'scale'), 'offset': ('高度偏移', 'number')}, 'ER': {}}
+                        'attempts': ('候选次数', 'integer'), 'dy': ('Y步距', 'positive'), 'scale': ('高度比例', 'scale'), 'offset': ('高度偏移', 'number')},
+               'Nano': {}, 'ER': {}}
     for key, (title, kind) in numeric[module].items():
         value = options.get(key)
         if value in (None, ''):
@@ -475,11 +490,132 @@ def load_json(path, module):
                     metadata, path, hashlib.sha256(raw).hexdigest())
 
 
+_NANO_MODULES = {}
+NANO_FOLDER = 'Nanoindentation Analysis'
+
+
+def nano_module_root(base):
+    """优先用项目目录里的 Nano 模块；临时工作区没有时回落到本仓库的正式模块。"""
+    base = Path(base)
+    if (base / 'nano_config.py').is_file():
+        return base.resolve()
+    fallback = Path(__file__).resolve().parents[1] / NANO_FOLDER
+    if (fallback / 'nano_config.py').is_file():
+        return fallback
+    raise ValueError(f'未找到纳米压痕配置模块：{base / "nano_config.py"}')
+
+
+def nano_config_api(base):
+    """按模块目录动态加载 nano_config，只复用其工作簿读写，不触碰分析算法。"""
+    base = nano_module_root(base)
+    cached = _NANO_MODULES.get(str(base))
+    if cached is not None:
+        return cached
+    import importlib.util
+    import sys
+    source = base / 'nano_config.py'
+    directory = str(base)
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
+    spec = importlib.util.spec_from_file_location('_gui_nano_config', source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _NANO_MODULES[str(base)] = module
+    return module
+
+
+def nano_global_problems(doc_or_base, values=None):
+    """全局参数的界面侧预检：只查单位/范围明显不合法，数值判定仍由分析程序负责。"""
+    base = doc_or_base if isinstance(doc_or_base, Path) else doc_or_base.base
+    api = nano_config_api(base)
+    if values is None:
+        values = (getattr(doc_or_base, 'metadata', None) or {}).get('globals') or {}
+    text = {k: str(v).strip() for k, v in values.items() if str(v).strip()}
+    problems = []
+    numeric = {
+        '参考载荷_mN': (0, None, '参考载荷 / mN 必须大于 0'),
+        '载荷容差_pct': (0, None, '载荷容差 / % 不能为负'),
+        '漂移上限_nm_s': (0, None, '漂移上限 / nm·s⁻¹ 不能为负'),
+        '离群z阈值': (0, None, '离群 z 阈值必须大于 0'),
+        '双峰最小间隙比': (0, 1, '双峰最小间隙比需在 0–1 之间'),
+        '压痕合并_E偏差上限_pct': (0, None, '压痕合并 E 上限 / % 不能为负'),
+        '压痕合并_H偏差上限_pct': (0, None, '压痕合并 H 上限 / % 不能为负'),
+        '分辨率_dpi': (150, 1200, '分辨率 / dpi 需在 150–1200 之间'),
+    }
+    for key, (lower, upper, message) in numeric.items():
+        if key not in text:
+            continue
+        try:
+            number = float(text[key])
+        except ValueError:
+            problems.append(f'{message}（当前：{text[key]}）')
+            continue
+        if not math.isfinite(number) or (upper is None and number <= lower) or (
+                upper is not None and not lower <= number <= upper):
+            problems.append(f'{message}（当前：{text[key]}）')
+    if '压痕合并_最小压痕数' in text:
+        try:
+            count = int(float(text['压痕合并_最小压痕数']))
+            if count < 1:
+                raise ValueError
+        except ValueError:
+            problems.append(f'压痕合并最小压痕数需为正整数（当前：{text["压痕合并_最小压痕数"]}）')
+    if '压痕合并_启用' in text and text['压痕合并_启用'].casefold() not in (
+            '1', '0', '1.0', '0.0', '是', '否', 'true', 'false', 'on', 'off'):
+        problems.append('压痕合并启用请填 1 或 0')
+    if '输出格式' in text:
+        formats = [t for t in re.split(r'[;,，、\s]+', text['输出格式'].casefold()) if t]
+        if not formats or any(t not in ('png', 'pdf', 'svg') for t in formats):
+            problems.append('输出格式只能取 png / pdf / svg，用分号分隔且至少一种')
+    if '端点边距' in text:
+        try:
+            edge = float(text['端点边距'])
+            if not 0 <= edge <= 0.35:
+                problems.append('端点边距需在 0–0.35 之间')
+        except ValueError:
+            problems.append('端点边距需为数字')
+    return problems
+
+
+def nano_global_rows(doc, base=None):
+    """把 GUI 里的全局参数还原成 nano_config 的工作簿行，顺序与 GLOBAL_KEYS 一致。"""
+    api = nano_config_api(base or doc.base)
+    values = (doc.metadata or {}).get('globals') or {}
+    return [[key, str(values.get(key, '')), api.GLOBAL_DOC.get(key, '')]
+            for key in api.GLOBAL_KEYS]
+
+
+def _read_nano_workbook(path, module, base=None):
+    api = nano_config_api(base or path.parent)
+    settings, global_rows = api.read_workbook(path)
+    rows = []
+    for item in settings.values():
+        rows.append({
+            'file': str(item.get('file') or ''),
+            'enabled': bool(item.get('include', True)),
+            'label': str(item.get('label') or ''),
+            'sample': '' if item.get('sample') is None else str(item.get('sample')),
+            'point': '' if item.get('point') is None else str(item.get('point')),
+            'group': str(item.get('group') or ''),
+            'note': str(item.get('note') or ''),
+        })
+    if not rows:
+        raise ValueError('配置表里没有可导入的文件行；可先用 fill_config.bat 导入 data，或从输入目录导入样本')
+    globals_value = {key: str(value) for key, value in global_rows.items()
+                     if value not in (None, '')}
+    metadata = {'imported_from': path.name, 'source_digest': digest(path),
+                'sheets': ['配置', '全局设置'], 'globals': globals_value,
+                'unmapped_rows': []}
+    return Document(module, Path(base or path.parent).resolve(), rows, {}, metadata)
+
+
 def read_exchange(path, module, base=None):
     """导入全部业务行，停用与无效行均保留以便修正；绝不回写来源文件。"""
     path = Path(path).resolve()
     if path.suffix.casefold() == '.json':
         return load_json(path, module)
+    if module == 'Nano' and path.suffix.casefold() in ('.xlsx', '.xlsm'):
+        return _read_nano_workbook(path, module, base)
     if module not in ALIASES:
         raise ValueError('本模块请打开 JSON 项目文件')
     lookup = {normalize(alias): key for key, aliases in ALIASES[module].items() for alias in aliases}
@@ -564,6 +700,10 @@ def resolve_source(doc, row, options=None):
         if not source.is_absolute():
             direct = doc.base / source
             source = direct if direct.is_file() or len(source.parts) > 1 else doc.base / 'data' / source
+    elif doc.module == 'Nano':
+        # MTS 导出的文件名必须保持原样：只按输入目录解析，不补也不改扩展名。
+        if not source.is_absolute():
+            source = Path((options or doc.options).get('input') or doc.base / 'data') / source
     else:
         source = source if source.is_absolute() else Path((options or doc.options).get('input') or doc.base / 'data') / source
         if not source.exists() and source.suffix.casefold() != '.txt':
@@ -624,15 +764,20 @@ def inspect_document(doc, *, check_files=False, options=None):
                     raise ValueError('输出名称不是合法的 Windows 文件名')
                 output = (kind, stem.casefold())
             else:
-                if source.suffix.casefold() != '.txt':
-                    raise ValueError('Raman 输入需要 TXT 光谱')
-                output = ('txt', re.sub(r'[<>:"/\\|?*]', '_', source.stem).casefold())
-                if mode != 'compare':
-                    normalized.add(flag(values.get('normalize'), False))
-                    if lower is None and values.get('xmin') is not None:
-                        lower = values['xmin']
-                    if upper is None and values.get('xmax') is not None:
-                        upper = values['xmax']
+                if doc.module == 'Nano':
+                    if source.suffix.casefold() not in ('.xls', '.xlsx'):
+                        raise ValueError('纳米压痕输入需要 MTS TestWorks 导出的 .xls 文件')
+                    output = ('xls', source.stem.casefold())
+                else:
+                    if source.suffix.casefold() != '.txt':
+                        raise ValueError('Raman 输入需要 TXT 光谱')
+                    output = ('txt', re.sub(r'[<>:"/\\|?*]', '_', source.stem).casefold())
+                    if mode != 'compare':
+                        normalized.add(flag(values.get('normalize'), False))
+                        if lower is None and values.get('xmin') is not None:
+                            lower = values['xmin']
+                        if upper is None and values.get('xmax') is not None:
+                            upper = values['xmax']
             if output in outputs:
                 field = 'stem' if doc.module == 'Ra' else 'file'
                 raise ValueError('启用样本的输出文件名重复')
@@ -642,9 +787,9 @@ def inspect_document(doc, *, check_files=False, options=None):
             active.append((values, source))
         except (ValueError, TypeError, OSError) as exc:
             problems.append(Problem(index, field, str(exc)))
-    if normalized and len(normalized) > 1:
+    if doc.module == 'Raman' and normalized and len(normalized) > 1:
         problems.append(Problem(None, 'normalize', 'Raman 启用行的归一化方式必须一致'))
-    if mode != 'compare' and ((lower is None) != (upper is None) or (lower is not None and lower >= upper)):
+    if doc.module == 'Raman' and mode != 'compare' and ((lower is None) != (upper is None) or (lower is not None and lower >= upper)):
         problems.append(Problem(None, 'xmin', 'Raman 共享区间需同时有上下限，且下限小于上限'))
     if doc.module == 'Raman' and mode == 'compare':
         try:
@@ -697,6 +842,8 @@ def write_snapshot_xlsx(doc, options, path):
             if candidate not in sources:
                 sources.append(candidate)
         return sources
+    if doc.module == 'Nano':
+        return _write_nano_snapshot(doc, active, path, options)
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = '配置'
@@ -707,6 +854,20 @@ def write_snapshot_xlsx(doc, options, path):
         ws.append([int(v) if isinstance(v, bool) else v for v in (values.get(k) for k in keys)])
     wb.save(path)
     wb.close()
+    return [source for _, source in active]
+
+
+def _write_nano_snapshot(doc, active, path, options):
+    """把界面启用行与全局参数冻结成 Nano 原生的 config.xlsx 形状，供 --config 读取。"""
+    api = nano_config_api(doc.base)
+    rows = []
+    for values, source in active:
+        record = {'file': str(source)}
+        for key in ('label', 'sample', 'point', 'group', 'note'):
+            record[key] = values.get(key)
+        record['include'] = 1 if flag(values.get('enabled'), True) else 0
+        rows.append([record.get(key) for key in api.KEYS])
+    api.write_workbook(path, rows, nano_global_rows(doc))
     return [source for _, source in active]
 
 
@@ -751,6 +912,24 @@ def export_xlsx(doc, destination):
             reference = str(doc.options.get('compare_reference') or '')
         api.write_compare_workbook(path, samples,
                                    _compare_parameters(doc.options, reference))
+        return
+    if doc.module == 'Nano':
+        api = nano_config_api(doc.base)
+        rows = []
+        for row in doc.rows:
+            record = {'file': str(resolve_source(doc, row))}
+            for key in ('label', 'sample', 'point', 'group', 'note'):
+                record[key] = row.get(key)
+            record['include'] = 1 if flag(row.get('enabled'), True) else 0
+            rows.append([record.get(key) for key in api.KEYS])
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix='.xlsx', dir=path.parent, delete=False) as handle:
+            staging = Path(handle.name)
+        try:
+            api.write_workbook(staging, rows, nano_global_rows(doc))
+            atomic_write(path, staging.read_bytes())
+        finally:
+            staging.unlink(missing_ok=True)
         return
     keys = RA_KEYS if doc.module == 'Ra' else ['enabled', *RAMAN_KEYS]
     headers = RA_HEADERS if doc.module == 'Ra' else ['启用(0/1)', *RAMAN_HEADERS]
@@ -816,6 +995,8 @@ def append_sources(doc, paths):
         if doc.module == 'Ra':
             row.update(noise=path.suffix.casefold() == '.dat', high='关闭', cutoff=80.0,
                        combined=path.suffix.casefold() == '.dat', single=True)
+        elif doc.module == 'Nano':
+            row.update(label='', group='', note='')
         else:
             row.update(normalize=True, peaks=True)
         added.append(row)

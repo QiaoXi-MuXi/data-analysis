@@ -53,7 +53,7 @@ def write_workbook(path, rows, overwrite=False):
         ("标注峰位(0/1)  1 或留空 = 标峰；0 = 这条谱不标", False),
         ("峰高阈值    标峰阈值，原始 counts；留空按该谱自适应 max(5.5σ, 1.1%×H_max)", False),
         ("            想按每条谱自动定阈值：先跑 fill_stack.bat 的思路手动填，或直接调大只留强峰", False),
-        ("颜色        谱线颜色，写 #RRGGBB 或 red/blue 这类名字；留空按红、绿、蓝顺序", False),
+        ("颜色        谱线颜色，写 #RRGGBB 或 red/blue 这类名字；留空按红、蓝、绿顺序", False),
         ("纵向偏移    纵向错开量，留空自动排布（一般不用填）", False),
         ("区间下限/上限  横向区间，可只填一端，空的一端自动取数据边界", False),
         ("", False),
@@ -62,6 +62,9 @@ def write_workbook(path, rows, overwrite=False):
         ("", False),
         ("说明：各位置的谱按基线纵向错开，纵刻度数字是错开后的位置，只适合看单条谱自身的强弱；", False),
         ("跨位置比较峰高请用 montage_peaks.csv 里的 H。", False),
+        ("", False),
+        ("样式（字体/字号/颜色/图例/网格/DPI）在追加的“样式设置”表；留空继承默认，", False),
+        ("字号单位 pt；旧版无该表的 montage.xlsx 直接可用，无需手工补列。", False),
     ]
     for text, bold in lines:
         doc.append([text])
@@ -70,6 +73,11 @@ def write_workbook(path, rows, overwrite=False):
     doc.column_dimensions["A"].width = 96
 
     wb.save(path)
+    try:
+        from _style_resolve import ensure_style_sheets
+        ensure_style_sheets(path)
+    except ImportError:
+        pass
     return path
 
 

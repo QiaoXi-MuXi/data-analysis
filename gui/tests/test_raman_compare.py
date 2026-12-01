@@ -171,12 +171,18 @@ class RamanCompareGuiTests(unittest.TestCase):
         page = window.pages['Raman']
         self.assertGreaterEqual(page.fields['mode'].count(), 3)
         self.assertEqual(page.fields['mode'].findData('compare'), 2)
+        self.assertIn('多峰堆叠', page.fields['mode'].itemText(0))
+        self.assertIn('多峰比对', page.fields['mode'].itemText(2))
+        self.assertIn('Montage', page.fields['mode'].itemText(3))
+        self.assertIn('peak_label_font_size_pt', page.fields)
+        self.assertTrue(page.fields['series_colors'].isEnabled())
         for key in ('compare_reference', 'reference_height', 'compare_tolerance',
                     'compare_normalize', 'zero_guard'):
             self.assertIn(key, page.fields)
         page.fields['mode'].setCurrentIndex(page.fields['mode'].findData('compare'))
         self.assertTrue(page.fields['compare_reference'].isEnabled())
         self.assertFalse(page.fields['height'].isEnabled())
+        self.assertFalse(page.fields['series_colors'].isEnabled())
 
 
     def test_window_distinguishes_five_raman_modes(self):

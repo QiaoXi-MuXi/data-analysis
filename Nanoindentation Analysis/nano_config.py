@@ -12,10 +12,12 @@ from __future__ import annotations
 import json
 import math
 import re
+import shutil
 from datetime import datetime
 from pathlib import Path
 
 from nano_core import discover_xls, load_config as load_json_config, parse_filename
+from nano_style import STYLE_GLOBAL_KEYS
 
 CONFIG_NAME = "config.xlsx"
 SHEET_NAME = "配置"
@@ -34,11 +36,12 @@ ALIASES = {
     "备注": "note", "说明": "note", "note": "note",
 }
 GLOBAL_HEADERS = ["参数", "值", "说明"]
+_STYLE_ONLY_KEYS = tuple(k for k in STYLE_GLOBAL_KEYS if k != "输出格式")
 GLOBAL_KEYS = ("参考载荷_mN", "载荷容差_pct", "漂移上限_nm_s", "离群z阈值",
                "双峰最小间隙比", "配对样品对", "绘图dpi", "输出格式",
                "压痕合并_启用", "压痕合并_E偏差上限_pct",
                "压痕合并_H偏差上限_pct", "压痕合并_最小压痕数",
-               "能量色阶", "端点边距", "样品配色")
+               "能量色阶", "端点边距", "样品配色") + _STYLE_ONLY_KEYS
 GLOBAL_DOC = {
     "参考载荷_mN": "标称最大载荷，用于偏差质控（默认 30）",
     "载荷容差_pct": "相对标称载荷的允许偏差 %（默认 8）",
@@ -59,6 +62,26 @@ GLOBAL_DOC = {
                  "分组很少时避免取到色轴最暗的两端"),
     "样品配色": ("按样品编号指定颜色，如 1100:#2f6fb5;1210:#d1495b;1120:#e08b2e；"
                  "未列出的样品用默认色板，也可写 其他:#5c6b73"),
+    # --- 公共样式字段（P2A.2）：中文显示名 + 单位 + 合法值示例 ---
+    "样式预设": "样式预设 | 枚举 | 首期仅 paper；旧配色模板名不属于样式预设",
+    "字体": "字体 | 字体名 | 英文/数字优先 Arial 或项目等价字体，中文走现有 CJK 回退；留空用项目默认",
+    "图标题字号_pt": "图标题字号 | 单位 pt | >0，示例 8；无标题时忽略",
+    "轴标题字号_pt": "轴标题字号 | 单位 pt | >0，示例 8",
+    "刻度字号_pt": "刻度字号 | 单位 pt | >0，示例 7",
+    "图例字号_pt": "图例字号 | 单位 pt | >0，示例 7；不随系列条数无限缩小",
+    "数值标注字号_pt": "数值标注字号 | 单位 pt | grouped_bar 柱顶数值标注，示例 8",
+    "峰值标注字号_pt": "峰值标注字号 | 单位 pt | Nano 不使用峰标注，字段为兼容保留，示例 10",
+    "最小标注字号_pt": "最小标注字号 | 单位 pt | 6–24 的布局硬下限；Nano 不使用，兼容保留，示例 8",
+    "线宽_pt": "主线宽 | 单位 pt | 主数据线默认宽度，示例 0.75",
+    "轴线宽_pt": "轴线宽 | 单位 pt | 坐标轴线与刻度线宽度，示例 0.7",
+    "图例位置": "图例位置 | 枚举 | auto/best/upper right/upper left/outside right；留空 auto",
+    "图例文字颜色": "图例文字颜色 | #RRGGBB | 只改图例文字，不改系列标记色，示例 #222222",
+    "系列颜色": "系列颜色 | #RRGGBB;#... | 分号分隔，按系列顺序循环；样品配色优先于本循环",
+    "配色": "调色板 | 命名调色板或色阶 | 保留既有命名调色板；energy 是有序色阶，不与分类色混用",
+    "背景颜色": "背景颜色 | #RRGGBB | 图与坐标轴背景，示例 #FFFFFF",
+    "网格线": "网格线 | 是/否 | Nano 按现有面板规则；留空沿用项目默认",
+    "网格颜色": "网格颜色 | #RRGGBB | 仅网格开启时生效，示例 #D9D9D9",
+    "分辨率_dpi": "分辨率 | dpi | 150–1200，仅影响位图，示例 600",
 }
 
 
@@ -237,6 +260,57 @@ def write_workbook(path, rows, globals_rows=None):
             doc.cell(row=doc.max_row, column=1).font = Font(bold=True, size=12)
     doc.column_dimensions["A"].width = 95
     wb.save(path)
+
+
+def upgrade_workbook(source, output=None, *, backup=True, allow_overwrite=False):
+    """只追加缺失的公共样式行，不重建工作簿（P2A.2）。
+
+    - 保留用户已填值、自建工作表、列顺序与既有单元格格式；
+    - 幂等：第二次运行不再追加任何行；
+    - 默认写到工作副本（``<name>_upgraded.xlsx``），源表不动；
+      ``allow_overwrite=True`` 覆盖源表前先在 ``_state`` 留时间戳备份。
+    返回写入的工作簿路径。
+    """
+    from openpyxl import load_workbook
+
+    src = Path(source)
+    if output is None:
+        out = src if allow_overwrite else src.with_name(src.stem + "_upgraded.xlsx")
+    else:
+        out = Path(output)
+    if out != src and out.exists() and not allow_overwrite:
+        raise FileExistsError(out)
+
+    wb = load_workbook(src)
+    if "全局设置" in wb.sheetnames:
+        gs = wb["全局设置"]
+    else:
+        gs = wb.create_sheet("全局设置")
+        gs.append(GLOBAL_HEADERS)
+
+    existing = set()
+    for row in gs.iter_rows(min_row=2, max_col=1, values_only=True):
+        if row and row[0] is not None and str(row[0]).strip():
+            existing.add(str(row[0]).strip())
+
+    added = []
+    for key in GLOBAL_KEYS:
+        if key in existing:
+            continue
+        gs.append([key, "", GLOBAL_DOC.get(key, "")])
+        added.append(key)
+
+    if allow_overwrite and out.resolve() == src.resolve() and backup:
+        state_dir = src.parent / STATE_DIR
+        state_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        backup_path = state_dir / f"{src.stem}.bak-{stamp}{src.suffix}"
+        shutil.copy2(src, backup_path)
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(out)
+    wb.close()
+    return out
 
 
 def read_workbook(path):
@@ -488,6 +562,9 @@ def load_settings(config_path=None, data_dir=None, create=True):
             row["group"] = infer_group(row.get("label"), row.get("sample"))
     cfg = _merge_globals(cfg, global_rows)
     cfg["配置文件"] = str(xlsx)
+    # 原始 Excel 全局行保留给共享样式适配层解析；只存文件名，不把绝对路径写进产物。
+    cfg["_global_rows"] = dict(global_rows)
+    cfg["_config_name"] = xlsx.name
     cfg["组间比较"]["关注样品对"] = [
         [sample_value(a), sample_value(b)]
         for a, b in cfg["组间比较"].get("关注样品对", [])

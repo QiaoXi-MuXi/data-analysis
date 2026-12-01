@@ -75,14 +75,69 @@ class SciPicPreviewTests(unittest.TestCase):
         self.assertEqual(list(self.page.values()), ['style_preset'])
         self.assertEqual(self.page.values()['style_preset'], 'paper')
 
-    def test_page_is_scrollable_and_tabs_reach_all_four_groups(self):
+    def test_page_is_scrollable_and_tabs_follow_the_common_workflow(self):
         self.assertIsInstance(self.page, SciPicPage)
         self.assertIsNotNone(self.page.body)
-        self.assertEqual(self.page.tabs.count(), 3)
-        self.assertEqual([self.page.tabs.tabText(i) for i in range(3)],
-                         ['01  输入与示意图', '02  映射与样式', '03  运行与结果'])
+        labels = [self.page.tabs.tabText(i) for i in range(self.page.tabs.count())]
+        self.assertEqual(labels, ['01  数据与配置', '02  映射与样式', '运行设置',
+                                  '02  运行记录', '03  分析结果', '04  图片组图'])
         self.assertTrue(self.page.body.widgetResizable())
         self.assertIsNotNone(self.page.body.widget())
+
+
+    def test_composite_tab_exposes_directory_and_candidate_controls(self):
+        page = self.page
+        self.assertTrue(page.comp_data.text())
+        self.assertEqual(page.comp_layout.currentData(), 'recommended')
+        self.assertEqual(page.comp_fit.currentData(), 'fit')
+        self.assertEqual(page.comp_target.currentData(), 'readable')
+        self.assertIsNotNone(page.comp_candidates)
+        self.assertIsNotNone(page.comp_results)
+        self.assertIsNotNone(page.comp_history)
+        state = page.state_values()
+        self.assertIn('comp', state)
+        self.assertEqual(state['comp']['layout'], 'recommended')
+
+    def test_composite_defaults_and_explicit_grid_request(self):
+        page = self.page
+        req = page.comp_build_request()
+        self.assertEqual(req.dpi, 600)
+        self.assertEqual(req.gap_mm, 2.0)
+        self.assertEqual(req.margin_mm, 3.0)
+        self.assertIsNone(req.label_size_pt)
+        page.comp_label_size.setCurrentIndex(page.comp_label_size.findData(10))
+        req = page.comp_build_request()
+        self.assertEqual(req.label_size_pt, 10)
+        page.comp_layout.setCurrentIndex(page.comp_layout.findData('grid'))
+        page.comp_rows.setCurrentIndex(page.comp_rows.findData(3))
+        page.comp_columns.setCurrentIndex(page.comp_columns.findData(2))
+        req = page.comp_build_request()
+        self.assertEqual(req.layout, 'grid')
+        self.assertEqual(req.rows, 3)
+        self.assertEqual(req.columns, 2)
+        self.assertIsNone(req.layout_spec)
+
+    def test_layout_sketch_updates_with_selection(self):
+        page = self.page
+        self.assertIn('自动评分', page.comp_sketch.text())
+        page.comp_layout.setCurrentIndex(page.comp_layout.findData('single-column'))
+        self.assertIn('单列竖排', page.comp_sketch.text())
+        page.comp_layout.setCurrentIndex(page.comp_layout.findData('matrix'))
+        self.assertIn('行组×列组', page.comp_sketch.text())
+
+    def test_result_preview_placeholder_present(self):
+        page = self.page
+        self.assertIsNotNone(page.comp_preview)
+        self.assertEqual(page.comp_preview.text(), '生成后在此预览组图')
+
+    def test_advanced_options_collapsed_by_default(self):
+        # 低频参数（推荐目标 / 编号 / 间距 / 边距 / 宽度 / DPI）默认收起。
+        page = self.page
+        self.assertFalse(page.comp_target.isVisible())
+        self.assertFalse(page.comp_dpi.isVisible())
+        req = page.comp_build_request()
+        self.assertEqual(req.target, 'readable')
+        self.assertEqual(req.dpi, 600)
 
     def test_workbook_open_buttons_follow_the_file(self):
         page = self.page
@@ -98,19 +153,20 @@ class SciPicPreviewTests(unittest.TestCase):
         ready.write_bytes(b'')
         page.workbook.setText(str(ready))
         self.assertTrue(page.open_workbook_button.isEnabled())
-        self.assertEqual(page.open_workbook_button.toolTip(), str(ready))
+        self.assertEqual(page.open_workbook_button.toolTip(), '导入工作副本的数据、设置和样式')
         self.assertIn('双击', page.workbook.toolTip())
 
-    def test_new_copy_opens_the_file_and_enables_the_button(self):
+    def test_new_copy_loads_the_file_in_gui_without_opening_excel(self):
         import app as app_module
         book = self.root / 'sci-pic' / 'out' / 'workbooks' / 'run-01.xlsx'
         book.parent.mkdir(parents=True, exist_ok=True)
         book.write_bytes(b'')
         opened = []
         with mock.patch.object(app_module.sci_pic_services, 'working_copy', return_value=book), \
-                mock.patch.object(app_module, 'open_path', side_effect=opened.append):
+                mock.patch.object(app_module, 'open_path', side_effect=opened.append), \
+                mock.patch.object(self.page, 'load_plot_document'):
             self.page.create_copy()
-        self.assertEqual(opened, [book])
+        self.assertEqual(opened, [])
         self.assertEqual(self.page.workbook.text(), str(book))
         self.assertTrue(self.page.open_workbook_button.isEnabled())
         self.assertIn('run-01.xlsx', self.page.status.text())
@@ -151,7 +207,8 @@ class SciPicPreviewTests(unittest.TestCase):
         book = out / 'pick.xlsx'
         book.write_bytes(b'')
         page.state['recent_workbooks'] = [str(self.root / 'old.xlsx')]
-        with mock.patch.object(page, 'load_style'):
+        with mock.patch.object(page, 'load_plot_document'), \
+                mock.patch.object(page, 'load_style'):
             page.use_recent(book)
         self.assertEqual(page.workbook.text(), str(book))
         self.assertEqual(page.state['recent_workbooks'][0], str(book))

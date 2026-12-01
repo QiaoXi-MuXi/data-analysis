@@ -8,7 +8,7 @@
            height 默认按每条谱自适应重算，--keep-height 保留手填值；
            --exclude 可排除若干文件（按相对路径或文件名匹配）。
   montage  --src 里每组 <组名>-1-1.png 配 <组名>-<序号>.txt，一行一条谱；
-           同组同文件原有的设置保留；新行沿用该组的归一化与颜色顺序。
+           同组同文件原有的设置保留；新行沿用该组的归一化，颜色按打点序号。
 
 用法:
     python _fill_stack.py                              # stack.xlsx, data/
@@ -23,8 +23,8 @@ sys.path.insert(0, HERE)
 from _make_stack_xlsx import (KEYS as STACK_KEYS, norm_header,
                               write_workbook)  # noqa: E402
 from plot_raman import auto_threshold, load_txt, natural_key  # noqa: E402
-from raman_montage import (MONTAGE_COLORS, MONTAGE_KEYS, discover_groups,
-                           montage_header, split_spectrum)  # noqa: E402
+from raman_montage import (MONTAGE_COLORS, MONTAGE_KEYS, color_index,
+                           discover_groups, montage_header, split_spectrum)  # noqa: E402
 import _make_montage_xlsx  # noqa: E402
 
 TARGETS = ("stack", "montage")
@@ -260,7 +260,7 @@ def fill_montage(path, src):
     """按 src 里的实物图/光谱重建 montage.xlsx。
 
     同组同文件的 label / normalize / peaks / height / color / offset /
-    区间 一律保留；新行沿用该组的归一化设置，颜色按组内顺序。
+    区间 一律保留；新行沿用该组的归一化设置，颜色按打点序号（缺首条不偏移）。
     """
     src = os.path.abspath(src)
     if not os.path.isdir(src):
@@ -315,7 +315,8 @@ def fill_montage(path, src):
                    "normalize": 1 if norm else 0,
                    "peaks": 1,
                    "height": None,
-                   "color": r["color"] or MONTAGE_COLORS[k % len(MONTAGE_COLORS)],
+                   "color": r["color"] or MONTAGE_COLORS[color_index(
+                       os.path.splitext(os.path.basename(r["file"]))[0], k)],
                    "offset": None, "xmin": None, "xmax": None}
             rows.append(row)
             added.append(row)

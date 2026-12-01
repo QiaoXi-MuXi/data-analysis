@@ -35,13 +35,15 @@ from plot_raman import (AX_L, AX_R, BLACK, CJK_FONT, DPI, FONT, FS, LW_FRAME,
                         label_peaks, load_txt, natural_key,
                         norm_header, peak_center, prepare_out, resolve_src,
                         safe_stem, save_figure, smooth, style_axes)
+from _style_resolve import (figure_size_for_renderer, font_for_renderer,
+                            record_audit, render_context, state_for_renderer)
 
 # 实物图：常见位图格式；其它扩展名按配置表写绝对路径也能用
 PHOTO_EXTS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
 
-# 位置 1/2/3 默认红/绿/蓝，正好对上实物图上常见的三个十字标记颜色；
+# 位置 1/2/3 默认红/蓝/绿，正好对上实物图上常见的三个十字标记颜色；
 # 位置更多的组继续往下循环。
-MONTAGE_COLORS = ["#e01b24", "#0f9d58", "#1a5fd0", "#b07d10",
+MONTAGE_COLORS = ["#e01b24", "#1a5fd0", "#0f9d58", "#b07d10",
                   "#7b3fa0", "#12776a", "#5f6b73", "#8a1538"]
 
 PHOTO_MAX_H = 7.2          # 竖长照片的高度上限；横片一般不触发，宽度优先和谱图区对齐
@@ -81,6 +83,18 @@ def split_spectrum(stem):
     if not m:
         return None
     return m.group("spot"), int(m.group(2))
+
+
+def color_index(stem, fallback):
+    """按文件名末位打点序号取色板索引（1→红、2→蓝、3→绿…）。
+
+    照片上十字颜色由仪器打点序号决定，缺首条的组（只剩 -2/-3）若按组内
+    行序重新排，颜色会整体偏移、和十字对不上；解析不出序号时才回退行序。
+    """
+    parsed = split_spectrum(stem)
+    if parsed and parsed[1] >= 1:
+        return (parsed[1] - 1) % len(MONTAGE_COLORS)
+    return fallback % len(MONTAGE_COLORS)
 
 
 def photo_spot(stem):
@@ -156,7 +170,7 @@ def discover_groups(src):
             notes.append("%s 有 %d 张实物图，用 %s，其余忽略"
                          % (spot, len(found), os.path.basename(found[0])))
         rows = [default_row(os.path.join(src, stem + ".txt"),
-                            label=stem, index=k)
+                            label=stem, index=color_index(stem, k))
                 for k, (_, stem) in enumerate(items)]
         groups.append({"name": spot, "photo": found[0], "rows": rows,
                        "window": None})
@@ -279,7 +293,8 @@ def load_montage(path, src):
                              % (path, name))
         for k, row in enumerate(g["rows"]):
             if not row["color"]:
-                row["color"] = MONTAGE_COLORS[k % len(MONTAGE_COLORS)]
+                stem = os.path.splitext(os.path.basename(row["file"]))[0]
+                row["color"] = MONTAGE_COLORS[color_index(stem, k)]
         window = g["window"]
         g["window"] = None if window == [None, None] else tuple(window)
         out.append(g)
@@ -322,13 +337,21 @@ def _window(curves, xlim):
     return lo, hi
 
 
-def render_montage(photo_path, curves, out_path, xlim=None):
+def render_montage(photo_path, curves, out_path, xlim=None, state=None):
+    state = state_for_renderer() if state is None else state
+    if state is None:
+        return _render_montage_impl(photo_path, curves, out_path, xlim, state)
+    with render_context(state, FONT):
+        return _render_montage_impl(photo_path, curves, out_path, xlim, state)
+
+
+def _render_montage_impl(photo_path, curves, out_path, xlim, state):
     """画一张拼图。curves 见 run_montage 里构造的字典。"""
     img = _prepare_photo(photo_path)
     img_h, img_w = img.shape[:2]
     aspect = img_h / float(img_w)
 
-    fig_w = PX_W / float(DPI)
+    fig_w, _fig_h = figure_size_for_renderer(PX_W, PX_W, state)
     # 照片左右边缘和下方谱图区对齐：上下一张图的宽度必须一样，否则两侧
     # 各留一条白边，看起来像两张图硬拼在一起。
     band_w = (AX_R - AX_L) * fig_w
@@ -340,7 +363,8 @@ def render_montage(photo_path, curves, out_path, xlim=None):
         photo_w = photo_h / aspect
     fig_h = MARGIN_TOP + photo_h + GAP_PHOTO + PANEL_H + MARGIN_BOTTOM
 
-    fig = plt.figure(figsize=(fig_w, fig_h), dpi=DPI, facecolor="white")
+    fig = plt.figure(figsize=(fig_w, fig_h),
+                     dpi=state.value("dpi", DPI) if state else DPI, facecolor="white")
 
     # ---- 上半区：实物图。轴框按图片长宽比给，imshow 正好铺满，不留白边
     photo_rect = [AX_L + (band_w - photo_w) / 2.0 / fig_w,
@@ -383,7 +407,8 @@ def render_montage(photo_path, curves, out_path, xlim=None):
 
     ax_h_pt = rect[3] * fig_h * 72.0
     band_pt = ax_h_pt / (len(prepared) * (1.0 + gap / max(spans)))
-    fs_peak = max(5.0, min(FS * 0.92, 0.55 * band_pt))
+    peak_font, peak_min = state.peak_sizes(FS, 8.0) if state else (FS, 8.0)
+    fs_peak = max(peak_min, min(peak_font * 0.92, 0.55 * band_pt))
     label_h = fs_peak / ax_h_pt * span_y
     pad = 0.40 * label_h
     stem_lo, stem_hi = 0.15 * label_h, 1.05 * label_h
@@ -391,7 +416,13 @@ def render_montage(photo_path, curves, out_path, xlim=None):
 
     handles, labels = [], []
     for k, ((c, y), off) in enumerate(zip(prepared, offs)):
-        color = c["color"] or MONTAGE_COLORS[k % len(MONTAGE_COLORS)]
+        row_color = c["color"]
+        if row_color:
+            color = row_color
+        elif state and state.uses("series_colors"):
+            color = state.series_color(k, MONTAGE_COLORS)
+        else:
+            color = MONTAGE_COLORS[k % len(MONTAGE_COLORS)]
         ln, = ax.plot(c["x"], y + off, color=color, lw=CURVE_LW,
                       antialiased=True, solid_capstyle="round", zorder=2)
         handles.append(ln)
@@ -399,9 +430,10 @@ def render_montage(photo_path, curves, out_path, xlim=None):
         if c["peaks"]:
             items = sorted((c["centers"][q], float(y[c["peaks"][q][1]]) + off)
                            for q in range(len(c["peaks"])))
-            label_peaks(ax, fig, rect, lo, hi, color, fs_peak, items,
-                        pad=pad, stem_lo=stem_lo, stem_hi=stem_hi,
-                        step_up=step_up, levels=4)
+            record_audit("montage", label_peaks(
+                ax, fig, rect, lo, hi, color, fs_peak, items,
+                pad=pad, stem_lo=stem_lo, stem_hi=stem_hi,
+                step_up=step_up, levels=4, state=state))
 
     # 上方留白要盖住最密的错层：4 档标签最多往上走 3 格，再加一行字高，
     # 否则贴顶那条谱的标签会被上边框切掉。
@@ -410,9 +442,11 @@ def render_montage(photo_path, curves, out_path, xlim=None):
     y_numbers = not any(c["normalize"] for c, _ in prepared)
     style_axes(ax, fig, lo, hi, y_numbers=y_numbers, y_ticks=y_numbers,
                ytick_x=AX_L - 0.0055,
-               xl_pos=(rect[0] + 0.5 * rect[2], 0.012))
-    ax.set_ylabel("CCD cts" if y_numbers else "norm.", fontsize=FS,
-                  fontfamily=FONT, color=BLACK, labelpad=0, ha="center",
+               xl_pos=(rect[0] + 0.5 * rect[2], 0.012), state=state)
+    axis_font = state.value("axis_title_font_size_pt", FS) if state else FS
+    axis_family = font_for_renderer(state) or FONT
+    ax.set_ylabel("CCD cts" if y_numbers else "norm.", fontsize=axis_font,
+                  fontfamily=axis_family, color=BLACK, labelpad=0, ha="center",
                   va="center", rotation_mode="anchor")
     ax.yaxis.set_label_coords(AX_L - 0.026, rect[1] + 0.5 * rect[3],
                              transform=fig.transFigure)
@@ -421,16 +455,19 @@ def render_montage(photo_path, curves, out_path, xlim=None):
     # 图例放到坐标轴外上方、右对齐：谱线本身占满整幅，图例搁框里必和右侧
     # 的峰位标签打架（荧光背景强的谱右端总有一串小峰）。
     # 一行放下全部：超过 3 条时若折行，第二行会顶到上方实物图上
-    leg = ax.legend(handles, labels, loc="lower right",
+    legend_cfg = state.legend("lower right", FS, BLACK) if state else {
+        "loc": "lower right", "fontsize": FS, "color": BLACK}
+    leg = ax.legend(handles, labels, loc=legend_cfg["loc"],
                     bbox_to_anchor=(1.0, 1.004),
                     ncol=min(len(labels), 5), borderaxespad=0.0, frameon=False,
                     handlelength=2.2, handletextpad=0.6, columnspacing=1.4,
-                    fontsize=FS)
+                    fontsize=legend_cfg["fontsize"])
+    legend_color = legend_cfg.get("color", BLACK)
     for txt in leg.get_texts():
-        txt.set_fontfamily(lfont)
-        txt.set_color(BLACK)
+        txt.set_fontfamily(font_for_renderer(state) or lfont)
+        txt.set_color(legend_color)
 
-    save_figure(fig, out_path, compress_level=6)
+    save_figure(fig, out_path, compress_level=6, state=state)
     plt.close(fig)
 
 

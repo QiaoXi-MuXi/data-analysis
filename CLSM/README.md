@@ -7,14 +7,28 @@
 | 输入 | `data/` 内 TXT 或已提供外部高度标定的 LSM，同名 TXT 优先；自动发现按文件名自然排序（`2-1` 在 `10-1` 前）。 |
 | 配置 | 命令行参数及本目录 `lsm_height_calibration.json`；LSM 换算须确认，默认跳过不可处理输入并记录原因。 |
 | 运行 | 双击本目录唯一的 `run.bat`，参数原样传递。 |
-| 输出 | `out/results/groove_paper_results.xlsx`、`out/paper_v5/`、`out/figures/2D/`、`out/figures/3D/`。默认启动会清理 `out/` 下本次结果（`out/runs/` 历史归档保留），重要结果请事先另存。 |
+| 输出 | `out/results/groove_paper_results.xlsx`、`out/paper_v5/`、`out/figures/2D/`、`out/figures/3D/`。默认运行只覆盖本次同名文件，不删除旧结果；需要清空时先确认范围（见下节“清理授权”）。 |
 | 环境检查 | 运行根目录 `check.bat`；使用共享 `../python/python.exe`，不回退系统 Python。 |
 
 根目录只保留代码、`run.bat`、`README.md`、`TASKS.md` 与高度确认配置 `lsm_height_calibration.json`。所有生成结果统一放在 `out/` 的二级子目录下：`out/results/` 存结果工作簿，`out/paper_v5/` 存论文级图表与审计 JSON，`out/figures/` 存 2D/3D 形貌与剖面图及清单，`out/runs/` 存历史独立结果目录（沿用 `results_*` 目录名）；review/verification 报告与示意图放在本机 `reports/`（与 `data/`、`out/` 一样只留本机、不纳入版本控制）；`.backups/` 为修改前历史备份。
 
-命令行无人值守运行可在当前 PowerShell 设置 `$env:DATA_ANALYSIS_NO_PAUSE='1'`，使失败时直接返回退出码；该设置不取消 Raman 无参数单谱模式的输入提示。检查后可用 `Remove-Item Env:DATA_ANALYSIS_NO_PAUSE` 移除。原始输入及现有输出位置保持原有约定。
+命令行无人值守运行可在当前 PowerShell 设置 `$env:DATA_ANALYSIS_NO_PAUSE='1'`，使失败时直接返回退出码，也不会停下来等按键；该变量不等于清理授权。检查后可用 `Remove-Item Env:DATA_ANALYSIS_NO_PAUSE` 移除。原始输入及现有输出位置保持原有约定。
 
 把 TXT 高度矩阵或已确认高度换算的 ZEN LSM 文件放入 `data/`，双击 `run.bat`。使用项目共用的 `../python/python.exe`，无需切换 Conda 或安装新依赖。九个 Python 模块须位于同一目录：`extract_groove.py`、`profile_sampling.py`、`profile_measurement.py`、`surface_plots.py`、`profile_plots.py`、`clsm_inputs.py`、`inspect_zen_lsm.py`、`groove_orientation.py`、`groove_local.py`。
+
+## 清理授权（2026-11-28 起）
+
+`CLSM/out/` 不再默认清空。直接双击或命令行运行只覆盖本次同名文件，`out/results/`、`out/paper_v5/`、`out/figures/` 里的旧图旧表都保留，适合留档对比和"上次的图还要不要"的判断。
+
+需要清空重来时，必须显式授权：
+
+- 双击 `run.bat` 会在分析前先执行 `extract_groove.py --clean-preview`，打印"将删除 N 个文件、M 个子目录；保留 out/runs"，然后要求输入 `y`；回车或其他输入都按"保留旧结果"继续。
+- 命令行把 `--clean-out` 传给 `run.bat`（或直接给 Python）才算授权，日志会打印 `[授权]`。
+- `--clean-preview` 是只读操作：列举范围、退出码 0，不改也不建任何文件，可以随时先看一眼。
+- 无论哪种方式，清理都发生在**分析成功之后**；输入检查失败或全部输入不可处理时旧结果原样保留（退出码 2 或 6）。
+- `DATA_ANALYSIS_NO_PAUSE=1` 只表示不暂停、不打开目录，**不构成删除授权**。
+
+本文档中 2026-11-28 之前各次运行的记录小节，凡是写"批处理会清理 out"的，描述的都是当时的旧默认；现在一律以本节为准。长期备份仍建议放 `out/runs/` 或 `out/` 之外。
 
 ## 横槽、纵槽与局部法向分级处理
 
@@ -63,7 +77,7 @@ LSM 使用唯一的 `TypeOfData=3`、`DataType=5` 单层浮点高度记录，不
 
 如果读取器只找到原始强度堆栈，当前代码尚不能重建与ZEN一致的高度；这属于支持范围限制，不表示原始扫描丢失或文件损坏。可在ZEN重建并保存Topography，或导出同名高度TXT放入data。2026-11-01全文件结构扫描及Pillow独立遍历显示：1、2.lsm各有101张512×512原始图和101张缩略图；3、4.lsm另多3份记录，包括浮点高度图。简单峰值/三点抛物线重建不能逐像素复现3、4保存的高度，因此不直接代替ZEN高度。
 
-**默认跳过不可处理的LSM并继续**：缺少可读高度、换算尚未确认、读取失败等会逐文件打印原因，并写入Excel“取样参数与输入”及`run_manifest.json`的`skipped_inputs`。只要有文件可处理，就分析这些文件；全部不可处理时退出码6，旧out和工作簿不改动。可加`--strict-inputs`恢复“任何LSM预检查失败即停止”。成功的正常BAT运行仍按原规则先清理out，故重要结果应另存。`--samples 3 4`按不含扩展名的样品名明确选择输入，仍优先同名TXT；未选择项也记录原因，所选样品不存在则在清理前报错。Excel只汇总实际成功的样品，不把跳过项计成0。
+**默认跳过不可处理的LSM并继续**：缺少可读高度、换算尚未确认、读取失败等会逐文件打印原因，并写入Excel“取样参数与输入”及`run_manifest.json`的`skipped_inputs`。只要有文件可处理，就分析这些文件；全部不可处理时退出码6，旧out和工作簿不改动。可加`--strict-inputs`恢复“任何LSM预检查失败即停止”。正常BAT运行默认不清理out（见“清理授权”），需要清空请在提示时输入 y 或在命令行加 `--clean-out`。`--samples 3 4`按不含扩展名的样品名明确选择输入，仍优先同名TXT；未选择项也记录原因，所选样品不存在则在清理前报错。Excel只汇总实际成功的样品，不把跳过项计成0。
 
 LSM 的 X/Y 步距直接取各文件元数据，不再按 TXT 的四舍五入表头假定。`--dy` 仍可显式覆盖，并记录来源。LSM 中有限零高度保留，只把非有限值作为缺失；尚未证实的失测/饱和掩码不擅自应用。TXT 的读入、零值假设和测量算法保持原样。
 
@@ -83,7 +97,7 @@ LSM 的 X/Y 步距直接取各文件元数据，不再按 TXT 的四舍五入表
 
 LSM量程及单位经用户确认不等于完成独立仪器标定；未知辅助记录仍不擅自当作有效性掩码应用。少量无法可靠定位的剖面仍记录并排除，不为填满表格而放宽测量质量要求。
 
-试算仍会触发批处理原有的 `out` 清理。需要保留现有结果时，用 Python 指定独立输出，省略 `--clean-out`：
+试算不再自动清理 `out`：直接 `run.bat` 保留旧结果，只在同名文件上覆盖。需要保留现有结果、又不想碰默认目录时，用 Python 指定独立输出并省略 `--clean-out`：
 
 ```powershell
 ..\python\python.exe -B .\extract_groove.py --dir "数据目录" --input-format lsm --lsm-height-mode metadata-pending --out out\lsm_trial --xlsx out\results\groove_lsm_trial.xlsx

@@ -44,7 +44,7 @@ def prepare_run(root, project, options, document=None):
     options = deepcopy(options)
     frozen = deepcopy(document) if document is not None else None
     configured = (project.key == 'Raman' and options['mode'] in ('config', 'compare')) or (
-        project.key == 'Ra' and options['mode'] == 'config')
+        project.key == 'Ra' and options['mode'] == 'config') or project.key == 'Nano'
     temporary = None
     state = root / 'out' / 'gui'
     if configured:
@@ -68,7 +68,7 @@ def prepare_run(root, project, options, document=None):
         # 使用原有适配器校验用户选定的父目录及全局参数，再创建独立运行位置。
         build_command(root, project, options)
         output = as_path(options['output'], root)
-        parent = output / 'out' / 'runs' if project.key in ('Ra', 'ER') and output == root / project.key else output / 'runs'
+        parent = output / 'out' / 'runs' if project.key in ('Ra', 'ER') and output == root / project.directory else output / 'runs'
         identity = datetime.now().strftime('%Y%m%d_%H%M%S_') + uuid.uuid4().hex[:8]
         folder = parent / identity
         folder.mkdir(parents=True, exist_ok=False)
@@ -83,7 +83,7 @@ def prepare_run(root, project, options, document=None):
                 stream.write(temporary.read_bytes())
             effective['config'] = str(config)
         command = build_command(root, project, effective)
-        snapshot = frozen if configured else Document(project.key, root / project.key)
+        snapshot = frozen if configured else Document(project.key, root / project.directory)
         snapshot.path, snapshot.fingerprint = None, None
         snapshot.options = effective
         snapshot.save(folder / 'project.json')

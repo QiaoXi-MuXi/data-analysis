@@ -388,6 +388,10 @@ def write_compare_workbook(path, samples=None, params=None, *, overwrite=False):
              "逐样品 compare_<文件名>.png、compare_shift.png 和 compare_run.json。", False),
             ("缺少对应峰位或 H 的单元格留空，不写 0；全部峰参与计算，绘图标注可单独减少。", False),
             ("", False),
+            ("样式（字体/字号/颜色/图例/网格/DPI）写在追加的“样式设置”工作表：", False),
+            ("留空 = 继承默认；字号单位 pt；旧版没有该表的 compare.xlsx 直接可用，无需补列。", False),
+            ("“系列颜色”作用于谱线/标注/图例标记；“图例文字颜色”只改图例文字。", False),
+            ("", False),
             ("参数说明", True),
         ]
         for text, bold in lines:
@@ -396,6 +400,11 @@ def write_compare_workbook(path, samples=None, params=None, *, overwrite=False):
                 info.cell(info.max_row, 1).font = Font(bold=True, size=12)
         info.column_dimensions["A"].width = 110
         _atomic_save(wb, path)
+        try:
+            from _style_resolve import ensure_style_sheets
+            ensure_style_sheets(path)
+        except ImportError:
+            pass
         return path
     finally:
         wb.close()

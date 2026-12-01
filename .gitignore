@@ -66,6 +66,7 @@ Desktop.ini
 # 本地 WIP 实验目录（登记见 LOCAL_ONLY.md）：抽取试验、校验输出、临时虚拟环境。
 # SEM/ 与 Nano/ 故意不加忽略：它们是待确认的候选内容，保持未跟踪以便单独决定。
 /1127/
+/1128/
 /_test_wip_extract_v3/
 /_verify_out_v4/
 /Raman_wip_out/
